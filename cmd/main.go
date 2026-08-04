@@ -4,7 +4,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
+
+	"golang.org/x/net/html"
+	"golang.org/x/net/html/atom"
 )
 
 type Frontier struct {
@@ -31,6 +35,25 @@ func (f *Frontier) pop() (string, bool) {
 
 func Defer(resp *http.Response) {
 	defer resp.Body.Close()
+}
+
+// function that extracts href links from our document body that we are fetching
+func extractLinks(body []byte) []string {
+	var urls []string
+	doc, err := html.Parse(strings.NewReader(string(body)))
+	if err != nil {
+		fmt.Println("error parsing the html: ", err)
+	}
+	for n := range doc.Descendants() {
+		if n.Type == html.ElementNode && n.DataAtom == atom.A {
+			for _, a := range n.Attr {
+				if a.Key == "href" {
+					urls = append(urls, a.Val)
+				}
+			}
+		}
+	}
+	return urls
 }
 
 func main() {
@@ -61,10 +84,8 @@ func main() {
 		}
 		body, _ := io.ReadAll(resp.Body)
 		Defer(resp)
-		fmt.Println(resp.StatusCode)
-		if len(body) > 500 {
-			fmt.Println(string(body[:500]))
-		}
+		links := extractLinks(body)
+		fmt.Println("found :", len(links), "links: ")
+		fmt.Print(links)
 	}
-
 }
