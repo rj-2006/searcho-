@@ -44,6 +44,22 @@ func (f *Frontier) pop() (string, bool) {
 	return item, true
 }
 
+type Visited struct {
+	mu      sync.Mutex
+	visited map[string]bool
+}
+
+// Claim marks url as visited and reports whether THIS call won the url
+func (v *Visited) Claim(url string) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.visited[url] {
+		return false
+	}
+	v.visited[url] = true
+	return true
+}
+
 func Defer(resp *http.Response) {
 	defer resp.Body.Close()
 }
@@ -72,6 +88,8 @@ func extractLinks(body []byte, pageUrl string) []string {
 	return urls
 }
 
+var maxdepth int
+
 func main() {
 	f1 := Frontier{}
 
@@ -88,14 +106,18 @@ func main() {
 
 	client := &http.Client{Transport: tr}
 
-	visited := make(map[string]bool)
+	visited := &Visited{visited: make(map[string]bool)} // visited dedup, now thread-safe
+	depth := make(map[string]int)                       // the depth map
+
+	maxdepth = 5
 
 	for {
 		url, ok := f1.pop()
-		visited[url] = true
 		if !ok {
 			break
 		}
+		d := depth[url]
+		visited.Claim(url)
 		resp, err := client.Get(url)
 		if err != nil {
 			fmt.Println("fetch failed:", err)
@@ -105,10 +127,12 @@ func main() {
 		Defer(resp)
 		links := extractLinks(body, url)
 		for link := range links {
-			if visited[links[link]] {
+			if d+1 > maxdepth {
+				continue
+			} else if !visited.Claim(links[link]) {
 				continue
 			} else {
-				visited[links[link]] = true
+				depth[links[link]] = d + 1
 				f1.Enqueue(links[link])
 			}
 		}
