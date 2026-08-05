@@ -80,8 +80,11 @@ func main() {
 
 	client := &http.Client{Transport: tr}
 
+	visited := make(map[string]bool)
+
 	for {
 		url, ok := f1.pop()
+		visited[url] = true
 		if !ok {
 			break
 		}
@@ -93,6 +96,14 @@ func main() {
 		body, _ := io.ReadAll(resp.Body)
 		Defer(resp)
 		links := extractLinks(body, url)
+		for link := range links {
+			if visited[links[link]] {
+				continue
+			} else {
+				visited[links[link]] = true
+				f1.Enqueue(links[link])
+			}
+		}
 		fmt.Println("found :", len(links), "links: ")
 		fmt.Print(links)
 	}
