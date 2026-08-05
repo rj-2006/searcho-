@@ -3,9 +3,12 @@ package main
 import (
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
+
+	"net/url"
 
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
@@ -38,8 +41,9 @@ func Defer(resp *http.Response) {
 }
 
 // function that extracts href links from our document body that we are fetching
-func extractLinks(body []byte) []string {
+func extractLinks(body []byte, pageUrl string) []string {
 	var urls []string
+	base, err := url.Parse(pageUrl)
 	doc, err := html.Parse(strings.NewReader(string(body)))
 	if err != nil {
 		fmt.Println("error parsing the html: ", err)
@@ -48,7 +52,11 @@ func extractLinks(body []byte) []string {
 		if n.Type == html.ElementNode && n.DataAtom == atom.A {
 			for _, a := range n.Attr {
 				if a.Key == "href" {
-					urls = append(urls, a.Val)
+					link, err := base.Parse(a.Val) // link is a url object check the docs for the structure
+					if err != nil {
+						log.Fatal(err)
+					}
+					urls = append(urls, link.String())
 				}
 			}
 		}
@@ -84,7 +92,7 @@ func main() {
 		}
 		body, _ := io.ReadAll(resp.Body)
 		Defer(resp)
-		links := extractLinks(body)
+		links := extractLinks(body, url)
 		fmt.Println("found :", len(links), "links: ")
 		fmt.Print(links)
 	}
