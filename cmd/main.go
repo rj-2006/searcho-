@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"net/url"
@@ -15,20 +16,27 @@ import (
 )
 
 type Frontier struct {
+	mu    sync.Mutex
 	items []string
 	head  int
 }
 
 func (f *Frontier) Enqueue(url string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.items = append(f.items, url)
 }
 
 func (f *Frontier) Size() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return len(f.items) - f.head
 }
 
 func (f *Frontier) pop() (string, bool) {
-	if f.Size() == 0 {
+	f.mu.Lock()
+	defer f.mu.Unlock() // whenever using defer mu.Unlock() it only executes after the function exits
+	if (len(f.items) - f.head) == 0 {
 		return "", false
 	}
 	item := f.items[f.head]
