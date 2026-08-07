@@ -88,6 +88,36 @@ func extractLinks(body []byte, pageUrl string) []string {
 	return urls
 }
 
+type Worker struct {
+	client *http.Client
+	f      *Frontier
+	v      *Visited
+	depth  map[string]int
+}
+
+func (w *Worker) process(url string) {
+	d := w.depth[url]
+	w.v.Claim(url)
+	resp, err := w.client.Get(url)
+	if err != nil {
+		fmt.Println("fetch failed", err)
+		return
+	}
+	body, _ := io.ReadAll(resp.Body)
+	Defer(resp)
+	links := extractLinks(body, url)
+	for link := range links {
+		if d+1 > maxdepth {
+			continue
+		} else if w.v.Claim(links[link]) {
+			continue
+		} else {
+			w.depth[links[link]] = d + 1
+			w.f.Enqueue(links[link])
+		}
+	}
+}
+
 var maxdepth int
 
 func main() {
