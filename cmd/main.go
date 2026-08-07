@@ -88,15 +88,17 @@ func extractLinks(body []byte, pageUrl string) []string {
 	return urls
 }
 
+// Worker Struct - the crawler minion
 type Worker struct {
-	client *http.Client
-	f      *Frontier
-	v      *Visited
-	depth  map[string]int
+	client   *http.Client
+	f        *Frontier
+	v        *Visited
+	depthMap *DepthMap
+	pending  *Pending
 }
 
 func (w *Worker) process(url string) {
-	d := w.depth[url]
+	d := w.depthMap.Get(url)
 	w.v.Claim(url)
 	resp, err := w.client.Get(url)
 	if err != nil {
@@ -110,7 +112,8 @@ func (w *Worker) process(url string) {
 		if d+1 > maxdepth {
 			continue
 		} else if w.v.Claim(links[link]) {
-			w.depth[links[link]] = d + 1
+			w.depthMap.Set(links[link], d+1)
+			w.pending.Add()
 			w.f.Enqueue(links[link])
 		} else {
 			continue
@@ -124,11 +127,56 @@ func (w *Worker) run(wg *sync.WaitGroup) {
 	defer wg.Done()
 	for {
 		url, ok := w.f.pop()
-		if !ok {
+		if ok {
+			w.process(url)
+			w.pending.Done()
+			continue
+		}
+		if w.pending.IsZero() {
 			break
 		}
-		w.process(url)
+		time.Sleep(time.Millisecond)
 	}
+}
+
+type Pending struct {
+	mu    sync.Mutex
+	count int
+}
+
+func (p *Pending) Add() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.count++
+}
+
+func (p *Pending) Done() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.count--
+}
+
+func (p *Pending) IsZero() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return (p.count == 0)
+}
+
+type DepthMap struct {
+	mu    sync.Mutex
+	depth map[string]int
+}
+
+func (d *DepthMap) Get(url string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.depth[url]
+}
+
+func (d *DepthMap) Set(url string, depth int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.depth[url] = depth
 }
 
 var maxdepth int
@@ -137,11 +185,16 @@ var wg sync.WaitGroup
 
 func main() {
 	f1 := Frontier{}
+	p := Pending{}
 
 	f1.Enqueue("https://google.com")
+	p.Add()
 	f1.Enqueue("https://reddit.com")
+	p.Add()
 	f1.Enqueue("https://x.com")
+	p.Add()
 	f1.Enqueue("https://news.ycombinator.com")
+	p.Add()
 
 	tr := &http.Transport{
 		MaxIdleConns:       10,
@@ -152,11 +205,10 @@ func main() {
 	client := &http.Client{Transport: tr}
 
 	visited := &Visited{visited: make(map[string]bool)} // visited dedup, now thread-safe
-	depth := make(map[string]int)                       // the depth map
-
+	depthMap := &DepthMap{depth: make(map[string]int)}  // the depth map, now thread-safe
 	maxdepth = 5
 
-	worker := &Worker{client: client, f: &f1, v: visited, depth: depth}
+	worker := &Worker{client: client, f: &f1, v: visited, depthMap: depthMap, pending: &p}
 	wg.Add(1)
 	go worker.run(&wg) // otherwise a deadlock might occur as if a simple wg is passed a copy of the waitgroup
 	// is created which decrements but not the waitgroup in our main function it always remains at
