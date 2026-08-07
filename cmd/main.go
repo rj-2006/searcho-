@@ -110,15 +110,30 @@ func (w *Worker) process(url string) {
 		if d+1 > maxdepth {
 			continue
 		} else if w.v.Claim(links[link]) {
-			continue
-		} else {
 			w.depth[links[link]] = d + 1
 			w.f.Enqueue(links[link])
+		} else {
+			continue
 		}
+	}
+	fmt.Println("found :", len(links), "links: ")
+	fmt.Print(links)
+}
+
+func (w *Worker) run(wg *sync.WaitGroup) {
+	defer wg.Done()
+	for {
+		url, ok := w.f.pop()
+		if !ok {
+			break
+		}
+		w.process(url)
 	}
 }
 
 var maxdepth int
+
+var wg sync.WaitGroup
 
 func main() {
 	f1 := Frontier{}
@@ -141,32 +156,10 @@ func main() {
 
 	maxdepth = 5
 
-	for {
-		url, ok := f1.pop()
-		if !ok {
-			break
-		}
-		d := depth[url]
-		visited.Claim(url)
-		resp, err := client.Get(url)
-		if err != nil {
-			fmt.Println("fetch failed:", err)
-			continue
-		}
-		body, _ := io.ReadAll(resp.Body)
-		Defer(resp)
-		links := extractLinks(body, url)
-		for link := range links {
-			if d+1 > maxdepth {
-				continue
-			} else if !visited.Claim(links[link]) {
-				continue
-			} else {
-				depth[links[link]] = d + 1
-				f1.Enqueue(links[link])
-			}
-		}
-		fmt.Println("found :", len(links), "links: ")
-		fmt.Print(links)
-	}
+	worker := &Worker{client: client, f: &f1, v: visited, depth: depth}
+	wg.Add(1)
+	go worker.run(&wg) // otherwise a deadlock might occur as if a simple wg is passed a copy of the waitgroup
+	// is created which decrements but not the waitgroup in our main function it always remains at
+	//  1 and hence the waitgroup never finishes
+	wg.Wait()
 }
