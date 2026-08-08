@@ -96,6 +96,8 @@ type Worker struct {
 	v        *Visited
 	depthMap *DepthMap
 	pending  *Pending
+	keywords []string
+	mode     string
 }
 
 func (w *Worker) process(url string) {
@@ -113,6 +115,9 @@ func (w *Worker) process(url string) {
 		if d+1 > maxdepth {
 			continue
 		} else if w.v.Claim(links[link]) {
+			if !w.matches(links[link]) {
+				continue
+			}
 			w.depthMap.Set(links[link], d+1)
 			w.pending.Add()
 			w.f.Enqueue(links[link])
@@ -138,6 +143,31 @@ func (w *Worker) run(wg *sync.WaitGroup) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+func (w *Worker) matchesAny(url string, keywords []string) bool {
+	for _, kw := range keywords {
+		if strings.Contains(url, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *Worker) matchesAll(url string, keywords []string) bool {
+	for _, kw := range keywords {
+		if !strings.Contains(url, kw) {
+			return false
+		}
+	}
+	return true
+}
+
+func (w *Worker) matches(url string) bool {
+	if w.mode == "deep" {
+		return w.matchesAll(url, w.keywords)
+	}
+	return w.matchesAny(url, w.keywords)
 }
 
 type Pending struct {
@@ -182,19 +212,30 @@ func (d *DepthMap) Set(url string, depth int) {
 
 var maxdepth int
 
+var keywords = []string{"golang", "intern"}
+var searchmode = "deep"
+
 var wg sync.WaitGroup
 
 func main() {
 	f1 := Frontier{}
 	p := Pending{}
 
-	f1.Enqueue("https://google.com")
+	f1.Enqueue("https://www.reddit.com/r/golang/")
 	p.Add()
-	f1.Enqueue("https://reddit.com")
+	f1.Enqueue("https://www.reddit.com/r/cscareerquestions")
 	p.Add()
-	f1.Enqueue("https://x.com")
+	f1.Enqueue("https://news.ycombinator.com/")
 	p.Add()
-	f1.Enqueue("https://news.ycombinator.com")
+	f1.Enqueue("https://x.com/")
+	p.Add()
+	f1.Enqueue("https://stackoverflow.com/questions/tagged/golang")
+	p.Add()
+	f1.Enqueue("https://www.indiehackers.com/")
+	p.Add()
+	f1.Enqueue("https://lobste.rs/")
+	p.Add()
+	f1.Enqueue("https://github.com/search?q=golang+intern")
 	p.Add()
 
 	tr := &http.Transport{
@@ -209,10 +250,12 @@ func main() {
 	depthMap := &DepthMap{depth: make(map[string]int)}  // the depth map, now thread-safe
 	maxdepth = 5
 
-	worker := &Worker{client: client, f: &f1, v: visited, depthMap: depthMap, pending: &p}
-	wg.Add(4)
-	go worker.run(&wg) // otherwise a deadlock might occur as if a simple wg is passed a copy of the waitgroup
-	// is created which decrements but not the waitgroup in our main function it always remains at
-	//  1 and hence the waitgroup never finishes
+	worker := &Worker{client: client, f: &f1, v: visited, depthMap: depthMap, pending: &p, keywords: keywords, mode: searchmode}
+	wg.Add(8)
+	for i := 0; i < 8; i++ {
+		go worker.run(&wg) // otherwise a deadlock might occur as if a simple wg is passed a copy of the waitgroup
+		// is created which decrements but not the waitgroup in our main function it always remains at
+		//  1 and hence the waitgroup never finishes
+	}
 	wg.Wait()
 }
