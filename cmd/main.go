@@ -80,6 +80,7 @@ func extractLinks(body []byte, pageUrl string) []string {
 					if err != nil {
 						log.Fatal(err)
 					}
+					link.Fragment = ""
 					urls = append(urls, link.String())
 				}
 			}
@@ -209,7 +210,7 @@ func main() {
 	maxdepth = 5
 
 	worker := &Worker{client: client, f: &f1, v: visited, depthMap: depthMap, pending: &p}
-	wg.Add(1)
+	wg.Add(4)
 	go worker.run(&wg) // otherwise a deadlock might occur as if a simple wg is passed a copy of the waitgroup
 	// is created which decrements but not the waitgroup in our main function it always remains at
 	//  1 and hence the waitgroup never finishes
