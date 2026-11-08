@@ -50,6 +50,22 @@ func Open(storagePath string) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newEngine(store)
+}
+
+// OpenReadOnly loads the same state but never writes — the CLI query/stats
+// path. Databases that were never indexed fail with ErrNothingIndexed-like
+// guidance (see storage.OpenReadOnly).
+func OpenReadOnly(storagePath string) (*Engine, error) {
+	store, err := storage.OpenReadOnly(storagePath)
+	if err != nil {
+		return nil, err
+	}
+	return newEngine(store)
+}
+
+// newEngine restores index state onto an open store.
+func newEngine(store *storage.Store) (*Engine, error) {
 	ix := index.New()
 	if err := store.LoadCheckpoint(ix); err != nil {
 		store.Close()

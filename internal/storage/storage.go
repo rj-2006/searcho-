@@ -16,8 +16,11 @@ package storage
 
 import (
 	"encoding/gob"
+	"errors"
 	"fmt"
 	"io"
+	"os"
+	"strings"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -69,10 +72,13 @@ type Store struct {
 }
 
 // Open opens (creating if needed) the database file and its buckets.
+// searcho is single-instance by design: bbolt takes an exclusive flock,
+// and a second process fails fast with a human message instead of
+// corrupting state or hanging.
 func Open(path string) (*Store, error) {
-	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: 1 * time.Second})
+	db, err := boltOpen(path, false)
 	if err != nil {
-		return nil, fmt.Errorf("open db %s: %w", path, err)
+		return nil, err
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
 		for _, b := range [][]byte{bucketDocs, bucketContent, bucketMeta, bucketCkpt} {
@@ -87,6 +93,41 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("create buckets: %w", err)
 	}
 	return &Store{db: db, path: path}, nil
+}
+
+// OpenReadOnly opens the database for readers only (CLI query/stats while
+// another CLI process is running). It takes a SHARED flock, so plain CLI
+// commands can overlap each other. Never writes; callers that mutate must
+// use Open.
+func OpenReadOnly(path string) (*Store, error) {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return nil, ErrNothingIndexed
+	}
+	db, err := boltOpen(path, true)
+	if err != nil {
+		return nil, err
+	}
+	return &Store{db: db, path: path}, nil
+}
+
+// ErrNothingIndexed means the database file doesn't exist yet — the
+// actionable first-step hint, not an internal error.
+var ErrNothingIndexed = errors.New("nothing indexed yet — run: searcho index <folder>")
+
+// boltOpen opens the file with the lock mode chosen, translating the bare
+// bbolt timeout into language a human can act on.
+func boltOpen(path string, readOnly bool) (*bolt.DB, error) {
+	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: 1 * time.Second, ReadOnly: readOnly})
+	if err != nil {
+		if errors.Is(err, bolt.ErrTimeout) || strings.Contains(strings.ToLower(err.Error()), "timeout") {
+			if readOnly {
+				return nil, fmt.Errorf("index is busy — a sweep is writing it right now; try again in a moment (%s)", path)
+			}
+			return nil, fmt.Errorf("index is locked — another searcho window is running, use it there or quit it first (single instance by design). %s", path)
+		}
+		return nil, fmt.Errorf("open db %s: %w", path, err)
+	}
+	return db, nil
 }
 
 // Close releases the database; concurrent second processes fail loudly
@@ -158,6 +199,9 @@ func (s *Store) GetCache() (map[string]FileMeta, error) {
 	cache := make(map[string]FileMeta)
 	err := s.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketMeta)
+		if b == nil {
+			return nil
+		}
 		if b.Get(keyCache) == nil {
 			return nil // fresh database — empty cache is fine
 		}
@@ -177,10 +221,14 @@ func (s *Store) PutCoverage(c Coverage) error {
 func (s *Store) GetCoverage() (Coverage, error) {
 	c := Coverage{}
 	err := s.db.View(func(tx *bolt.Tx) error {
-		if tx.Bucket(bucketMeta).Get(keyCoverage) == nil {
+		b := tx.Bucket(bucketMeta)
+		if b == nil {
 			return nil
 		}
-		return getGob(tx.Bucket(bucketMeta), keyCoverage, &c)
+		if b.Get(keyCoverage) == nil {
+			return nil
+		}
+		return getGob(b, keyCoverage, &c)
 	})
 	return c, err
 }
@@ -222,7 +270,11 @@ func (s *Store) SaveCheckpoint(idx *index.Index) error {
 
 func (s *Store) LoadCheckpoint(idx *index.Index) error {
 	return s.db.View(func(tx *bolt.Tx) error {
-		data := tx.Bucket(bucketCkpt).Get(keyMain)
+		b := tx.Bucket(bucketCkpt)
+		if b == nil {
+			return nil // read-only open on a never-initialized db
+		}
+		data := b.Get(keyMain)
 		if data == nil {
 			return nil // fresh database
 		}
