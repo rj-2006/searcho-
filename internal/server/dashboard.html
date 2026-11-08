@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>searcho</title>
+<style>
+  :root {
+    --bg: #000000;
+    --fg: #e0e0e0;
+    --dim: #808080;
+    --muted: #555555;
+    --surface: #111111;
+    --accent: #22c55e;
+    --error: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; background: var(--bg); color: var(--fg);
+    font: 14px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    padding: 3rem 1.5rem; line-height: 1.5;
+  }
+  .wrap { max-width: 780px; margin: 0 auto; }
+  header { margin-bottom: 2rem; }
+  .logo { font-size: 1.1rem; font-weight: 700; color: var(--fg); }
+  .logo-dim { color: var(--muted); font-weight: 400; margin-left: 0.5rem; }
+  .prompt-box {
+    display: flex; align-items: center; border: 1px solid var(--muted);
+    border-radius: 6px; padding: 0.6rem 0.8rem; background: var(--surface);
+  }
+  .prompt-sym { color: var(--fg); font-weight: bold; margin-right: 0.6rem; }
+  input {
+    flex: 1; background: transparent; border: none; outline: none;
+    color: var(--fg); font: inherit; font-size: 1rem;
+  }
+  input::placeholder { color: var(--muted); }
+  .stat { color: var(--dim); font-size: 0.8rem; margin: 0.8rem 0; }
+  .hit {
+    margin: 1.2rem 0; padding-left: 0.8rem;
+    border-left: 2px solid var(--muted);
+  }
+  .hit:hover { border-left-color: var(--fg); }
+  .hit .row1 { display: flex; gap: 0.6rem; align-items: baseline; flex-wrap: wrap; }
+  .rank { color: var(--dim); }
+  .title { font-weight: 700; color: var(--fg); }
+  .age { color: var(--dim); font-size: 0.8rem; }
+  .pct { font-weight: 700; font-size: 0.85rem; color: var(--dim); }
+  .pct.top { color: var(--fg); }
+  .path { color: var(--muted); font-size: 0.8rem; margin-top: 0.2rem; }
+  .tags { color: var(--dim); font-size: 0.8rem; margin-top: 0.2rem; }
+  .snip {
+    margin: 0.4rem 0 0; color: var(--dim); font-size: 0.85rem;
+  }
+  b { color: #ffffff; background: #222222; font-weight: bold; padding: 0 2px; }
+  .empty { color: var(--dim); padding: 1.5rem 0; }
+  footer {
+    margin-top: 4rem; color: var(--muted); font-size: 0.75rem; border-top: 1px solid #222;
+    padding-top: 1rem;
+  }
+  a { color: var(--dim); text-decoration: none; }
+  a:hover { color: var(--fg); }
+</style>
+</head>
+<body><div class="wrap">
+  <header>
+    <span class="logo">▌ searcho</span>
+    <span class="logo-dim">personal search index</span>
+  </header>
+  <div class="prompt-box">
+    <span class="prompt-sym">❯</span>
+    <input id="q" autocomplete="off" autofocus placeholder="type to search notes…">
+  </div>
+  <div id="stat" class="stat"></div>
+  <div id="out"></div>
+  <footer>
+    <a href="/api/search?q=quantum">/api/search</a> ·
+    <a href="/api/stats">/api/stats</a> ·
+    <code>curl -X POST /api/reindex</code>
+  </footer>
+</div>
+<script>
+const q = document.getElementById('q'), out = document.getElementById('out'), stat = document.getElementById('stat');
+let t;
+const deb = f => { clearTimeout(t); t = setTimeout(f, 120); };
+
+function age(ms) {
+  const s = ms/1000;
+  if (s < 300) return 'now'; if (s < 3600) return Math.floor(s/60)+'m';
+  if (s < 86400) return Math.floor(s/3600)+'h';
+  if (s < 14*86400) return Math.floor(s/86400)+'d';
+  if (s < 60*86400) return Math.floor(s/604800)+'w';
+  return Math.floor(s/2592000)+'mo';
+}
+function esc(s){ return s.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+
+function hl(snip, spans) {
+  const bytes = new TextEncoder().encode(snip);
+  const dec = new TextDecoder();
+  let html = '', at = 0;
+  for (const [a,b] of spans.sort((x,y)=>x[0]-y[0])) {
+    html += esc(dec.decode(bytes.slice(at,a))) + '<b>' + esc(dec.decode(bytes.slice(a,b))) + '</b>';
+    at = b;
+  }
+  return html + esc(dec.decode(bytes.slice(at)));
+}
+
+async function go() {
+  const query = q.value.trim();
+  if (!query) { out.innerHTML = ''; stat.textContent=''; return; }
+  const r = await fetch('/api/search?q=' + encodeURIComponent(query));
+  const d = await r.json();
+  if (!d.results || !d.results.length) {
+    out.innerHTML = '<div class="empty">└ No matches found.</div>';
+    stat.textContent = '';
+    return;
+  }
+  stat.textContent = `• Found ${d.results.length} results`;
+  out.innerHTML = d.results.map((h,i) => {
+    const isTop = h.pct_of_top >= 80;
+    return `<div class="hit">
+      <div class="row1">
+        <span class="rank">${i+1}.</span>
+        <span class="title">${esc(h.title)}</span>
+        <span class="age">${age(h.mtime ? (Date.now()-h.mtime*1000) : 0)}</span>
+        <span class="pct ${isTop ? 'top' : ''}">${h.pct_of_top}%</span>
+      </div>
+      <div class="path">${esc(h.path)}</div>
+      ${h.tags && h.tags.length ? '<div class="tags">'+h.tags.map(t=>`#${esc(t)}`).join(' ')+'</div>' : ''}
+      ${h.snippet ? `<div class="snip">${hl(h.snippet, h.spans||[])}</div>` : ''}
+    </div>`;
+  }).join('') + '<div style="margin-top:1.5rem;color:var(--muted)">└ ✓ End of results</div>';
+}
+
+q.addEventListener('input', () => deb(go));
+</script>
+</body>
+</html>
