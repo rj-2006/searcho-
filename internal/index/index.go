@@ -27,11 +27,12 @@ import (
 // it lives in the storage layer (one key per doc) and is loaded lazily,
 // so startup cost is proportional to metadata, not corpus size.
 type Doc struct {
-	ID      string // sha256 of absolute path
-	Path    string
-	Title   string // display title (base name, extension stripped)
-	ModTime int64  // seconds
-	Size    int64
+	ID      string   // sha256 of absolute path
+	Path    string   //
+	Title   string   // display title: frontmatter title, else base name minus ext
+	ModTime int64    // seconds
+	Size    int64    //
+	Tags    []string // vault frontmatter tags (M4-lite, gob-compatible append)
 }
 
 // Posting locates a term inside one document's body, with byte offsets.

@@ -5,6 +5,7 @@
 package vaultindex
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"fmt"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"searcho/internal/index"
+	"searcho/internal/obsidian"
 	"searcho/internal/storage"
 	"searcho/internal/tokenizer"
 )
@@ -22,6 +24,7 @@ import (
 var skipDirs = map[string]bool{
 	".git": true, ".obsidian": true, "node_modules": true,
 	".venv": true, "venv": true, "target": true, "dist": true,
+	"bin": true, "build": true,
 }
 
 // indexExts: personal-corpus allow-list. "" covers extension-less files
@@ -189,6 +192,15 @@ const (
 	actionIndex
 )
 
+// isBinary checks if content contains a null byte (standard git heuristic to avoid indexing ELF/compiled binaries).
+func isBinary(content []byte) bool {
+	probe := content
+	if len(probe) > 8000 {
+		probe = probe[:8000]
+	}
+	return bytes.IndexByte(probe, 0) >= 0
+}
+
 // considerFile decides what to do with one file and, when needed, does it.
 // Fast path: mtime+size pre-filter; only then hash. A hash equal to the
 // cached one means mtime churn without content change → skip (touch-proof).
@@ -207,6 +219,9 @@ func (vx *Indexer) considerFile(path string, info os.FileInfo, root string) (fil
 	content, err := os.ReadFile(path)
 	if err != nil {
 		return actionAdd, fmt.Errorf("read: %w", err)
+	}
+	if isBinary(content) {
+		return actionSkip, nil
 	}
 	hash := fmt.Sprintf("%x", sha256.Sum256(content))
 
@@ -228,17 +243,30 @@ func (vx *Indexer) considerFile(path string, info os.FileInfo, root string) (fil
 
 // indexOne tokenizes title, body and the root-relative FOLDER path, and
 // persists doc metadata and content. Returns the doc so single-file updates
-// can reuse it for their atomic save.
+// can reuse it for their atomic save. Vault frontmatter (when present)
+// overrides the display title and its tags join the title field with the
+// same boost — a note declaring `title:`/`tags:` says more than its name.
 func (vx *Indexer) indexOne(path string, content []byte, info os.FileInfo, root string) (*index.Doc, error) {
 	docID := docID(path)
 	body := vx.tok.Tokenize(string(content))
 	title := vx.tok.Tokenize(filepath.Base(path))
+
 	doc := &index.Doc{
 		ID:      docID,
 		Path:    path,
 		Title:   index.TitleOf(path),
 		ModTime: info.ModTime().Unix(),
 		Size:    info.Size(),
+	}
+	if fm, ok := obsidian.Parse(string(content)); ok {
+		if fm.Title != "" {
+			doc.Title = fm.Title
+			title = vx.tok.Tokenize(fm.Title)
+		}
+		doc.Tags = fm.Tags
+		for _, tag := range fm.Tags {
+			title = append(title, vx.tok.Tokenize(tag)...)
+		}
 	}
 	vx.ix.Upsert(doc, body, title, vx.pathTokens(path, root))
 
@@ -253,11 +281,15 @@ func (vx *Indexer) indexOne(path string, content []byte, info os.FileInfo, root 
 
 // UpdateFile re-indexes a single file (M2: fsnotify event path). Strict
 // single-transaction discipline: doc, content, cache AND checkpoint are
-// persisted in ONE BoltDB Update, per the storage-layer contract.
+// persisted in ONE BoltDB Update, per the storage-layer contract. Content
+// identical to the cache (touch/chmod bursts) costs zero writes.
 func (vx *Indexer) UpdateFile(path string) error {
 	content, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", path, err)
+	}
+	if isBinary(content) {
+		return nil
 	}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -267,8 +299,16 @@ func (vx *Indexer) UpdateFile(path string) error {
 
 	// The root this file belonged to, from the previous sweep.
 	vx.mu.Lock()
-	root := vx.cache[path].Root
+	cached, hadCached := vx.cache[path]
 	vx.mu.Unlock()
+
+	// No-op guard: a pure chmod/touch (or editor burst re-fire) with
+	// unchanged size must not spend a database transaction.
+	if hadCached && cached.Hash == hash && cached.MTime == info.ModTime().Unix() && cached.Size == info.Size() {
+		return nil
+	}
+
+	root := cached.Root
 	if root == "" {
 		root = filepath.Dir(path)
 	}
