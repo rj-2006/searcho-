@@ -1,0 +1,10 @@
+bin/
+*.exe
+*.test
+*.out
+*.db
+vendor/
+.vscode/
+.idea/
+config.json
+searcho
