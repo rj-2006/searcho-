@@ -7,4 +7,4 @@ vendor/
 .vscode/
 .idea/
 config.json
-searcho
+/searcho

@@ -1,7 +1,7 @@
-// Package tui implements Searcho's charm-bracelet terminal UI: type-to-
-// search over the live index, ranked result cards with match-anchored
-// snippets, highlighted hits, readable %-of-top scores, recency badges —
-// and a coverage footer that keeps the index honest.
+// Package tui implements Searcho's terminal UI, built strictly according to
+// the Codex CLI Design System: minimal, monochrome, adaptive, text-forward,
+// with line gutter (▌, │, └) output, cosine-wave shimmer animations, and
+// 36-frame block art startup variants.
 package tui
 
 import (
@@ -9,15 +9,16 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
 	"searcho/internal/search"
+	"searcho/internal/vaultindex"
 	"searcho/pkg/config"
 )
 
@@ -29,14 +30,19 @@ type reconcileDoneMsg struct{ err error }
 // editorClosedMsg is returned after $EDITOR exits.
 type editorClosedMsg struct{}
 
+// animTickMsg drives the cosine-wave shimmer and startup animation.
+type animTickMsg time.Time
+
+// liveMsg wraps a watcher flash so Update can react (status + re-search).
+type liveMsg vaultindex.WatchEvent
+
 // ——— model ———————————————————————————————————————————————————————————————
 
-// Model is the bubbletea root model.
+// Model is the bubbletea root model for Searcho.
 type Model struct {
 	engine        *search.Engine
 	cfg           *config.Config
 	input         textinput.Model
-	spinner       spinner.Model
 	results       []search.Result
 	cursor        int
 	fuzzy         bool
@@ -45,44 +51,80 @@ type Model struct {
 	errMsg        string
 	renderedQuery string // last query we searched for (change detection)
 	rootMode      bool   // true while the input is capturing a root path
-	reconciling   bool   // drives the header spinner
+	reconciling   bool   // drives the header shimmer animation
+	startedLive   bool   // watcher armed after first reconcile
+	liveCh        <-chan vaultindex.WatchEvent
+
+	// Codex CLI animations
+	animTick       int            // incremented on each tick (~60ms)
+	startupVariant StartupVariant // selected randomly per session
+	startupFrame   int            // 0..35 frames
+	showStartup    bool           // plays on initial boot
 }
 
-// New builds the TUI model; it kicks the startup reconcile sweep in the
-// background so search is usable immediately and coverage arrives shortly.
+func tickCmd() tea.Cmd {
+	return tea.Tick(60*time.Millisecond, func(t time.Time) tea.Msg {
+		return animTickMsg(t)
+	})
+}
+
+// waitForLive blocks on the next watcher flash; re-armed after each one.
+func waitForLive(ch <-chan vaultindex.WatchEvent) tea.Cmd {
+	return func() tea.Msg {
+		ev, ok := <-ch
+		if !ok {
+			return liveMsg{Action: "done"}
+		}
+		return liveMsg(ev)
+	}
+}
+
+// watchRootCmd live-registers a root right after the add-root sweep.
+func watchRootCmd(engine *search.Engine, root string) tea.Cmd {
+	return func() tea.Msg {
+		_ = engine.WatchRoot(root)
+		return nil
+	}
+}
+
+// New builds the TUI model.
 func New(engine *search.Engine, cfg *config.Config) Model {
 	ti := textinput.New()
 	ti.Placeholder = placeholderFor(cfg)
 	ti.Prompt = "❯ "
+	ti.PromptStyle = StyleBold
+	ti.TextStyle = StylePrimary
+	ti.PlaceholderStyle = StyleMuted
 	ti.CharLimit = 256
 	ti.Width = 64
 	ti.Focus()
 
-	sp := spinner.New()
-	sp.Spinner = spinner.MiniDot
-	sp.Style = styleAccent
+	variant := RandomVariant()
 
 	return Model{
-		engine:      engine,
-		cfg:         cfg,
-		input:       ti,
-		spinner:     sp,
-		reconciling: true,
-		status:      "first sweep…",
+		engine:         engine,
+		cfg:            cfg,
+		input:          ti,
+		reconciling:    true,
+		status:         "initial sweep",
+		animTick:       0,
+		startupVariant: variant,
+		startupFrame:   0,
+		showStartup:    len(cfg.Roots) > 0, // play startup animation if configured
 	}
 }
 
 func placeholderFor(cfg *config.Config) string {
 	if len(cfg.Roots) == 0 {
-		return "no roots yet — press ctrl+n and point me at a folder"
+		return "no roots configured — press ctrl+n to add a folder"
 	}
-	return "search your notes…"
+	return "type to search notes…"
 }
 
 func (m Model) Init() tea.Cmd {
 	return tea.Batch(
 		textinput.Blink,
-		m.spinner.Tick,
+		tickCmd(),
 		reconcileCmd(m.engine),
 	)
 }
@@ -103,31 +145,65 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = msg.Width, msg.Height
 		return m, nil
 
-	case spinner.TickMsg:
-		if m.reconciling {
-			var cmd tea.Cmd
-			m.spinner, cmd = m.spinner.Update(msg)
-			return m, cmd
+	case animTickMsg:
+		m.animTick++
+		if m.showStartup {
+			m.startupFrame++
+			if m.startupFrame >= 36 {
+				m.showStartup = false
+			}
 		}
-		return m, nil
+		return m, tickCmd()
 
 	case reconcileDoneMsg:
 		m.reconciling = false
 		if msg.err != nil {
 			m.errMsg = fmt.Sprintf("sweep: %v", msg.err)
 		} else {
-			m.status = "sweep ✓"
+			m.status = "index synced"
 		}
 		m.runSearch()
+
+		// Start live fsnotify watcher after initial sweep
+		if !m.startedLive && len(m.cfg.Roots) > 0 {
+			if err := m.engine.StartWatcher(); err == nil {
+				m.startedLive = true
+				m.liveCh = m.engine.LiveEvents()
+				if m.liveCh != nil {
+					return m, waitForLive(m.liveCh)
+				}
+			}
+		}
+		return m, nil
+
+	case liveMsg:
+		switch msg.Action {
+		case "added", "updated", "removed":
+			m.status = fmt.Sprintf("%s %s", msg.Action, filepath.Base(msg.Path))
+			m.errMsg = ""
+			if m.input.Value() != "" {
+				m.runSearch()
+			}
+		case "failed":
+			m.errMsg = "live: " + msg.Path + ": " + msg.Detail
+		}
+		if m.liveCh != nil {
+			return m, waitForLive(m.liveCh)
+		}
 		return m, nil
 
 	case tea.KeyMsg:
+		// Any interaction dismisses startup animation immediately
+		if m.showStartup {
+			m.showStartup = false
+		}
+
 		switch msg.Type {
 		case tea.KeyCtrlC:
 			return m, tea.Quit
+
 		case tea.KeyEsc:
 			if m.rootMode {
-				// esc cancels root capture; it is already the global quit key.
 				m.rootMode = false
 				m.input.Prompt = "❯ "
 				m.input.Placeholder = placeholderFor(m.cfg)
@@ -136,16 +212,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			return m, tea.Quit
+
 		case tea.KeyUp:
 			if m.cursor > 0 {
 				m.cursor--
 			}
 			return m, nil
+
 		case tea.KeyDown:
 			if m.cursor < len(m.results)-1 {
 				m.cursor++
 			}
 			return m, nil
+
 		case tea.KeyEnter:
 			if m.rootMode {
 				return m, m.addRootCmd()
@@ -165,15 +244,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				})
 			}
 			return m, nil
+
 		case tea.KeyCtrlF:
 			m.fuzzy = !m.fuzzy
 			m.runSearch()
 			return m, nil
+
 		case tea.KeyCtrlN:
 			m.rootMode = !m.rootMode
 			if m.rootMode {
-				m.input.Prompt = "+ "
-				m.input.Placeholder = "type a folder path — your vault, repo, notes dir"
+				m.input.Prompt = "❯ "
+				m.input.Placeholder = "enter folder path to index…"
 				m.input.SetValue("")
 			} else {
 				m.input.Prompt = "❯ "
@@ -197,12 +278,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-// lastQuery is a tiny helper so Update can detect query changes.
 func (m Model) lastQuery() string { return m.renderedQuery }
 
-// addRootCmd registers the path typed in rootMode as a new root, saves the
-// config, and launches a reconcile sweep for everything. Runs in the tea
-// command goroutine (busy work stays off Update).
 func (m *Model) addRootCmd() tea.Cmd {
 	path := strings.TrimSpace(m.input.Value())
 	if path == "" {
@@ -218,10 +295,13 @@ func (m *Model) addRootCmd() tea.Cmd {
 	m.rootMode = false
 	m.input.SetValue("")
 	m.input.Placeholder = placeholderFor(m.cfg)
-	m.status = "root added — sweeping…"
+	m.status = "root added · sweeping"
 	m.engine.SetRoots(m.cfg.Roots)
 	m.reconciling = true
-	return tea.Batch(m.spinner.Tick, reconcileCmd(m.engine))
+	return tea.Batch(
+		reconcileCmd(m.engine),
+		watchRootCmd(m.engine, path),
+	)
 }
 
 func (m *Model) runSearch() {
@@ -240,56 +320,6 @@ func (m *Model) runSearch() {
 	m.results = results
 }
 
-// ——— palette —————————————————————————————————————————————————————————————
-// A cool glass-on-dark scheme: deep blue accents, jade highlights, one
-// warm yellow for attention. Nothing screams; everything glows quietly.
-
-var (
-	styleAccent     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#82aaff"))
-	styleLogo       = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#c792ea"))
-	styleRule       = lipgloss.NewStyle().Foreground(lipgloss.Color("#2a2f45"))
-	styleDim        = lipgloss.NewStyle().Foreground(lipgloss.Color("#697098"))
-	styleTitle      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#d6deeb"))
-	styleTitleSel   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffffff"))
-	stylePath       = lipgloss.NewStyle().Foreground(lipgloss.Color("#697098"))
-	styleSnippet    = lipgloss.NewStyle().Foreground(lipgloss.Color("#8b93b0"))
-	styleSnippetSel = lipgloss.NewStyle().Foreground(lipgloss.Color("#d6deeb"))
-	styleHighlight  = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(lipgloss.Color("#0b0e14")).
-			Background(lipgloss.Color("#c3e88d"))
-
-	styleCardSel = lipgloss.NewStyle().
-			Background(lipgloss.Color("#1e2233")).
-			Padding(0, 1)
-
-	styleFresh  = lipgloss.NewStyle().Foreground(lipgloss.Color("#c3e88d")) // jade: hours old
-	styleWarm   = lipgloss.NewStyle().Foreground(lipgloss.Color("#ffcb6b")) // gold: days old
-	styleStale  = lipgloss.NewStyle().Foreground(lipgloss.Color("#565f89")) // dim: months old
-	styleErr    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#f07178"))
-	styleChip   = lipgloss.NewStyle().Foreground(lipgloss.Color("#2a2f45"))
-	styleHelp   = lipgloss.NewStyle().Foreground(lipgloss.Color("#565f89"))
-	styleDotOK  = lipgloss.NewStyle().Foreground(lipgloss.Color("#c3e88d"))
-	styleDotMid = lipgloss.NewStyle().Foreground(lipgloss.Color("#ffcb6b"))
-	styleDotBad = lipgloss.NewStyle().Foreground(lipgloss.Color("#f07178"))
-
-	styleWelcome = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(lipgloss.Color("#3d4366")).
-			Padding(1, 2)
-)
-
-func scoreStyle(pct int) lipgloss.Style {
-	switch {
-	case pct >= 75:
-		return styleAccent
-	case pct >= 35:
-		return styleWarm
-	default:
-		return styleDim
-	}
-}
-
 // ——— view —————————————————————————————————————————————————————————————————
 
 func (m Model) View() string {
@@ -299,245 +329,296 @@ func (m Model) View() string {
 	}
 
 	var b strings.Builder
-	b.WriteString(m.header() + "\n")
-	b.WriteString(styleRule.Render(strings.Repeat("─", min(w, 100))) + "\n")
-	b.WriteString(m.input.View() + "\n")
 
-	if m.errMsg != "" {
-		b.WriteString(styleErr.Render(" ⚠ "+m.errMsg) + "\n")
+	// 1. Startup animation or Top Header
+	if m.showStartup {
+		b.WriteString(m.startupVariant.Frame(m.startupFrame) + "\n\n")
+	} else {
+		b.WriteString(m.header() + "\n\n")
 	}
 
-	switch {
-	case len(m.results) == 0 && len(m.cfg.Roots) == 0:
-		b.WriteString("\n")
-		b.WriteString(m.welcomeCard())
-	case len(m.results) == 0 && m.input.Value() != "":
-		b.WriteString(styleDim.Render("   no matches — try fewer words, or ctrl+f for fuzzy") + "\n")
-	case len(m.results) > 0:
-		b.WriteString("\n")
-		maxShow := 12
-		from := 0
-		if m.cursor >= maxShow {
-			from = m.cursor - maxShow + 1
+	// 2. Main content area
+	if m.rootMode {
+		b.WriteString(m.renderAddRootDialog(w) + "\n")
+	} else {
+		// Input prompt
+		b.WriteString("  " + m.input.View() + "\n")
+
+		if m.errMsg != "" {
+			b.WriteString("  " + StyleError.Render("✗ "+m.errMsg) + "\n")
 		}
-		to := min(from+maxShow, len(m.results))
-		top := m.results[0].Score
-		for i, rank := from, from+1; i < to; i, rank = i+1, rank+1 {
-			b.WriteString(m.card(i, rank, m.results[i], top) + "\n")
+
+		switch {
+		case len(m.results) == 0 && len(m.cfg.Roots) == 0:
+			b.WriteString("\n" + m.renderWelcomeDialog(w) + "\n")
+
+		case len(m.results) == 0 && m.input.Value() != "":
+			b.WriteString("\n  " + StyleDim.Render("No matches found. Try fewer words or Ctrl+F for fuzzy matching.") + "\n")
+
+		case len(m.results) > 0:
+			b.WriteString("\n")
+			maxShow := 10
+			from := 0
+			if m.cursor >= maxShow {
+				from = m.cursor - maxShow + 1
+			}
+			to := min(from+maxShow, len(m.results))
+			top := m.results[0].Score
+
+			for i := from; i < to; i++ {
+				b.WriteString(m.renderResultItem(i, i+1, m.results[i], top) + "\n")
+			}
+
+			// End marker per Codex gutter pattern: └ Done / End
+			endMsg := fmt.Sprintf("%d results", len(m.results))
+			if len(m.results) == 1 {
+				endMsg = "1 result"
+			}
+			b.WriteString("  " + GutterEnd + StyleSuccess.Render("✓ ") + StyleDim.Render(endMsg) + "\n")
 		}
 	}
 
+	// 3. Footer
 	b.WriteString("\n" + m.footer())
 	return b.String()
 }
 
-// header renders the logo, the live spinner while sweeping, and the chips.
+// header renders the minimal monochrome header.
 func (m Model) header() string {
-	logo := " ⌕ " + styleLogo.Render("searcho")
+	var left strings.Builder
+	left.WriteString("  " + StyleBold.Render("searcho"))
+
+	// Status with Shimmer animation
 	if m.reconciling {
-		logo += " " + m.spinner.View() + " sweeping"
+		left.WriteString("  " + ShimmerWorking("Sweeping notes...", m.animTick))
+	} else if m.status != "" {
+		left.WriteString("  " + StyleDim.Render(m.status))
 	}
-	logo += "   " + m.chips() + " " + (inputHeader(m))
-	return logo
-}
 
-func inputHeader(m Model) string {
-	if m.rootMode {
-		return styleLogo.Render("＋ adding root — esc cancels")
-	}
-	return ""
-}
-
-// chips summarize index state in one glanceable row.
-func (m Model) chips() string {
-	var parts []string
-
-	n := len(m.cfg.Roots)
-	if n == 0 {
-		parts = append(parts, styleErr.Render("✗ no roots"))
+	// Meta info
+	nRoots := len(m.cfg.Roots)
+	cov := m.engine.Coverage()
+	var meta []string
+	if nRoots == 0 {
+		meta = append(meta, StyleMuted.Render("0 roots"))
 	} else {
-		parts = append(parts, styleAccent.Render(fmt.Sprintf("◈ %d root%s", n, plural(n))))
+		meta = append(meta, fmt.Sprintf("%d root%s", nRoots, plural(nRoots)))
 	}
-
-	if cov := m.engine.Coverage(); cov.Docs > 0 {
-		parts = append(parts, styleDim.Render(fmt.Sprintf("◇ %d doc%s", cov.Docs, plural(cov.Docs))))
+	if cov.Docs > 0 {
+		meta = append(meta, fmt.Sprintf("%d docs", cov.Docs))
 	}
-
 	if m.fuzzy {
-		parts = append(parts, styleLogo.Render("⚡ fuzzy"))
-	} else {
-		parts = append(parts, styleChip.Render("⚡ fuzzy"))
+		meta = append(meta, StyleBold.Render("fuzzy"))
 	}
-	return strings.Join(parts, " ")
+
+	if len(meta) > 0 {
+		left.WriteString("  " + StyleMuted.Render("· "+strings.Join(meta, " · ")))
+	}
+
+	return left.String()
 }
 
-// card renders one ranked hit: rank marker, title, recency badge,
-// %-of-top-score, path — and the highlighted snippet on the next line.
-func (m Model) card(i, rank int, r search.Result, top float64) string {
+// renderResultItem renders one hit using the Codex Line Gutter pattern:
+//
+//	▌ 1. Document Title     100%   now
+//	│ …matching snippet with highlight…
+//	│ path/to/document.md  #tag1
+func (m Model) renderResultItem(i, rank int, r search.Result, top float64) string {
 	sel := i == m.cursor
 
-	marker := styleDim.Render(fmt.Sprintf("%d.", rank))
+	var gutter string
 	if sel {
-		marker = styleAccent.Render("▸")
+		gutter = GutterActive // ▌ in Primary
+	} else {
+		gutter = GutterEmpty // 2 spaces
 	}
-	title := styleTitle.Render(r.Doc.Title)
+
+	// Title line
+	var titleStyle lipgloss.Style
 	if sel {
-		title = styleTitleSel.Render(r.Doc.Title)
+		titleStyle = StyleBold
+	} else {
+		titleStyle = StylePrimary
 	}
-	badge, badgeStyle := relBadge(r.Doc.ModTime)
 
 	pct := 0
 	if top > 0 {
 		pct = int(math.Round(r.Score / top * 100))
 	}
-	score := fmt.Sprintf("%3d%%", pct)
 
-	// Reserve room for rank, badge, and score columns before truncating.
-	pathBudget := max(20, m.width-hudWidth(18))
-	path := stylePath.Render(shorten(r.Doc.Path, pathBudget))
+	// Recency badge (monochrome, bold for recent)
+	badge, badgeStyle := formatRecency(r.Doc.ModTime)
 
-	head := fmt.Sprintf(" %s %s  %s  %s  %s",
-		marker,
-		title,
+	// Score
+	scoreStr := fmt.Sprintf("%3d%%", pct)
+	var scoreStyle lipgloss.Style
+	if pct >= 80 {
+		scoreStyle = StyleBold
+	} else {
+		scoreStyle = StyleDim
+	}
+
+	line1 := fmt.Sprintf("  %s%s %s  %s  %s",
+		gutter,
+		StyleDim.Render(fmt.Sprintf("%2d.", rank)),
+		titleStyle.Render(r.Doc.Title),
 		badgeStyle.Render(badge),
-		scoreStyle(pct).Render(score),
-		path,
+		scoreStyle.Render(scoreStr),
 	)
 
-	snippet := m.snippetFor(r)
+	// Continuation line for snippet
+	contGutter := "  "
 	if sel {
-		head = styleCardSel.Render(head)
-		snippet = styleCardSel.Render("  " + snippet)
+		contGutter += GutterCont // │ in Muted
 	} else {
-		snippet = "  " + snippet
+		contGutter += "  "
 	}
-	return head + "\n" + snippetStyle(sel).Render(snippet)
+
+	snippet := m.formatSnippet(r, sel)
+	line2 := contGutter + snippet
+
+	// Metadata line (path + tags)
+	pathBudget := max(24, m.width-30)
+	shortPath := shorten(r.Doc.Path, pathBudget)
+	var metaParts []string
+	metaParts = append(metaParts, shortPath)
+	if len(r.Doc.Tags) > 0 {
+		for _, tag := range r.Doc.Tags[:min(3, len(r.Doc.Tags))] {
+			metaParts = append(metaParts, "#"+tag)
+		}
+	}
+
+	line3 := contGutter + StyleMuted.Render(strings.Join(metaParts, "  "))
+
+	return line1 + "\n" + line2 + "\n" + line3
 }
 
-func snippetStyle(selected bool) lipgloss.Style {
+// formatSnippet highlights matched tokens cleanly in monochrome (bold white).
+func (m Model) formatSnippet(r search.Result, selected bool) string {
+	if r.Snippet == "" {
+		return StyleDim.Render("…")
+	}
+
+	var baseStyle lipgloss.Style
 	if selected {
-		return styleSnippetSel
+		baseStyle = StylePrimary
+	} else {
+		baseStyle = StyleDim
 	}
-	return styleSnippet
-}
 
-func (m Model) snippetFor(r search.Result) string {
 	if len(r.Spans) == 0 {
-		return r.Snippet
+		return baseStyle.Render(r.Snippet)
 	}
+
+	highlightStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#ffffff"))
+
 	var b strings.Builder
 	pos := 0
 	for _, span := range r.Spans {
 		a, c := span[0], span[1]
-		if a > pos {
-			b.WriteString(r.Snippet[pos:a])
+		if a > pos && a <= len(r.Snippet) {
+			b.WriteString(baseStyle.Render(r.Snippet[pos:a]))
 		}
-		b.WriteString(styleHighlight.Render(r.Snippet[min(a, c):c]))
-		pos = c
+		if a < len(r.Snippet) && c <= len(r.Snippet) && a < c {
+			b.WriteString(highlightStyle.Render(r.Snippet[a:c]))
+		}
+		pos = max(pos, c)
 	}
 	if pos < len(r.Snippet) {
-		b.WriteString(r.Snippet[pos:])
+		b.WriteString(baseStyle.Render(r.Snippet[pos:]))
 	}
 	return b.String()
 }
 
-// welcomeCard is the first-run state: short, confident, action-first.
-func (m Model) welcomeCard() string {
-	body := strings.Join([]string{
-		styleLogo.Render("your terminal, with a memory"),
-		"",
-		"  searcho indexes notes and repos on your machine — locally,\n" +
-			"  no cloud, no account, instant as you type.",
-		"",
-		"  " + styleAccent.Render("press ctrl+n") + " and point me at a folder — a notes vault,\n" +
-			"  a project repo, a documentation tree. any folder works.",
-		"",
-		styleDim.Render("  or from another terminal:  searcho index ~/your/notes"),
-	}, "\n")
-	return styleWelcome.Render(body)
+// renderAddRootDialog renders the rounded dialog for adding a root path.
+func (m Model) renderAddRootDialog(width int) string {
+	body := "Add a folder to index (notes vault, repo, documents):\n\n  " + m.input.View()
+	options := []string{
+		"[Enter] Add",
+		"[Esc] Cancel",
+	}
+	return RenderDialog("Add Folder", body, options, width)
 }
 
-// footer keeps the promise: coverage at a glance, last sweep, transient note.
+// renderWelcomeDialog renders the onboarding dialog when no roots are indexed.
+func (m Model) renderWelcomeDialog(width int) string {
+	body := "Searcho indexes your Obsidian vaults, code repositories,\n" +
+		"and documents locally. Zero cloud. Fast as you type.\n\n" +
+		"Get started by pointing searcho at a folder."
+	options := []string{
+		"[Ctrl+N] Add folder",
+		"[Ctrl+F] Fuzzy",
+		"[Esc] Quit",
+	}
+	return RenderDialog("Welcome to Searcho", body, options, width)
+}
+
+// footer renders the minimal bottom status line.
 func (m Model) footer() string {
 	cov := m.engine.Coverage()
 
-	dot, label := m.coverageDot(cov)
-	sweep := relSweep(cov.LastReconcile)
-
-	left := fmt.Sprintf(" %s %s · sweep %s", dot, label, sweep)
-	if m.status != "" {
-		left += "  ·  " + styleDim.Render(m.status)
+	// Coverage indicator: green dot for full, red dot for issues
+	var dot string
+	if cov.Files > 0 && cov.Failed == 0 {
+		dot = StyleSuccess.Render("●")
+	} else if cov.Failed > 0 {
+		dot = StyleError.Render("●")
+	} else {
+		dot = StyleMuted.Render("○")
 	}
-	help := "↑↓ select · ⏎ open · ^n root · ^f fuzzy · esc quit"
-	pad := m.width - len(help) - visibleLen(left)
-	if pad < 2 {
-		pad = 2
-	}
-	return left + strings.Repeat(" ", pad) + styleHelp.Render(help)
-}
 
-func (m Model) coverageDot(cov search.Coverage) (string, string) {
-	label := fmt.Sprintf("coverage %d/%d (%d failed)", cov.Files-cov.Failed, cov.Files, cov.Failed)
+	covLabel := fmt.Sprintf("coverage %d/%d", cov.Files-cov.Failed, cov.Files)
 	if cov.Files == 0 {
-		return styleDotBad.Render("●"), stylePath.Render("no coverage yet")
+		covLabel = "no roots"
 	}
-	ratio := float64(cov.Files-cov.Failed) / float64(cov.Files)
-	switch {
-	case ratio >= 0.99:
-		return styleDotOK.Render("●"), stylePath.Render(label)
-	case ratio >= 0.90:
-		return styleDotMid.Render("●"), stylePath.Render(label)
-	default:
-		return styleDotBad.Render("●"), stylePath.Render(label)
+
+	left := fmt.Sprintf("  %s %s", dot, StyleMuted.Render(covLabel))
+
+	help := "↑↓ select  ⏎ open  ^n root  ^f fuzzy  esc quit"
+	gap := m.width - visibleLen(left) - len(help) - 4
+	if gap < 2 {
+		gap = 2
 	}
+
+	return left + strings.Repeat(" ", gap) + StyleMuted.Render(help)
 }
 
-// ——— helpers ——————————————————————————————————————————————————————————————
-
-// relBadge turns a modification time into a glanceable age chip: now/2h/3d/2mo/1y.
-func relBadge(modUnix int64) (string, lipgloss.Style) {
-	const day = 24 * time.Hour
-	d := time.Since(time.Unix(modUnix, 0))
+// formatRecency outputs clean monochrome age text.
+func formatRecency(modUnix int64) (string, lipgloss.Style) {
 	if modUnix == 0 {
-		return "—", styleStale
+		return "—", StyleMuted
 	}
+	d := time.Since(time.Unix(modUnix, 0))
+	const day = 24 * time.Hour
+
+	var s string
 	switch {
 	case d < 5*time.Minute:
-		return "now", styleFresh
+		s = "now"
 	case d < time.Hour:
-		return fmt.Sprintf("%dm", int(d.Minutes())), styleFresh
+		s = fmt.Sprintf("%dm", int(d.Minutes()))
 	case d < day:
-		return fmt.Sprintf("%dh", int(d.Hours())), styleFresh
+		s = fmt.Sprintf("%dh", int(d.Hours()))
 	case d < 14*day:
-		return fmt.Sprintf("%dd", int(d.Hours()/24)), styleWarm
+		s = fmt.Sprintf("%dd", int(d.Hours()/24))
 	case d < 60*day:
-		return fmt.Sprintf("%dw", int(d.Hours()/(24*7))), styleWarm
+		s = fmt.Sprintf("%dw", int(d.Hours()/(24*7)))
 	case d < 365*day:
-		return fmt.Sprintf("%dmo", int(d.Hours()/(24*30))), styleStale
+		s = fmt.Sprintf("%dmo", int(d.Hours()/(24*30)))
 	default:
-		return fmt.Sprintf("%dy", int(d.Hours()/(24*365))), styleStale
+		s = fmt.Sprintf("%dy", int(d.Hours()/(24*365)))
 	}
+
+	if d < 2*time.Hour {
+		return s, StyleSuccess // subtle green for fresh items
+	}
+	if d < 7*day {
+		return s, StylePrimary // foreground white for recent
+	}
+	return s, StyleMuted // dimmed for older
 }
 
-// relSweep renders when the last reconcile ran, from the human's side of it.
-func relSweep(t time.Time) string {
-	if t.IsZero() {
-		return "never"
-	}
-	d := time.Since(t)
-	switch {
-	case d < time.Minute:
-		return "just now"
-	case d < time.Hour:
-		return fmt.Sprintf("%dm ago", int(d.Minutes()))
-	case d < 24*time.Hour:
-		return fmt.Sprintf("%dh ago", int(d.Hours()))
-	default:
-		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
-	}
-}
-
-// shorten truncates long paths from the left (where personal vaults are deep).
+// shorten truncates strings from the left.
 func shorten(p string, max int) string {
 	if max <= 1 {
 		return "…"
@@ -548,15 +629,18 @@ func shorten(p string, max int) string {
 	return "…" + p[len(p)-max:]
 }
 
-// hudWidth is the fixed chrome a card reserves (rank + badge + score + gaps).
-func hudWidth(extra int) int { return 20 + extra }
-
-// visibleLen approximates printable width (we only use ASCII in the footer).
 func visibleLen(s string) int {
 	n := 0
+	inEsc := false
 	for _, r := range s {
-		if r > 0x2500 { // box-drawing glyphs count as one cell
-			n += 1
+		if r == 0x1b {
+			inEsc = true
+			continue
+		}
+		if inEsc {
+			if r == 'm' {
+				inEsc = false
+			}
 			continue
 		}
 		n++
@@ -571,7 +655,7 @@ func plural(n int) string {
 	return "s"
 }
 
-// Run starts the TUI in alt-screen mode.
+// Run starts the Bubbletea program.
 func Run(engine *search.Engine, cfg *config.Config) error {
 	p := tea.NewProgram(New(engine, cfg), tea.WithAltScreen())
 	_, err := p.Run()
