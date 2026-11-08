@@ -41,6 +41,7 @@ type Engine struct {
 	vault *vaultindex.Indexer
 	tok   *tokenizer.Tokenizer
 	roots []string // remembered roots for reconcile-all operations
+	watch *vaultindex.Watcher
 }
 
 // Open loads storage, restores the postings checkpoint and change-detection
@@ -85,6 +86,57 @@ func (e *Engine) SetRoots(roots []string) { e.roots = roots }
 
 // Roots returns the configured roots.
 func (e *Engine) Roots() []string { return e.roots }
+
+// StartWatcher turns on live indexing over the configured roots (M2).
+// Idempotent per engine; runs its event loop in a goroutine. Call after
+// the startup reconcile so the change-detection cache is populated
+// (fresh-vs-update latching in the watcher relies on it).
+func (e *Engine) StartWatcher() error {
+	if e.watch != nil {
+		return nil
+	}
+	w, err := vaultindex.NewWatcher(e.vault)
+	if err != nil {
+		return fmt.Errorf("watcher: %w", err)
+	}
+	for _, root := range e.roots {
+		if err := w.WatchRoot(root); err != nil {
+			// a missing root here is the sweep's failure domain too; don't
+			// block the other roots from going live.
+			continue
+		}
+	}
+	go w.Run()
+	e.watch = w
+	return nil
+}
+
+// WatchRoot live-registers an additional root (TUI ctrl+n path).
+func (e *Engine) WatchRoot(root string) error {
+	if e.watch == nil {
+		return nil
+	}
+	return e.watch.WatchRoot(root)
+}
+
+// LiveEvents streams applied live-change flashes (added/updated/removed
+// per path). Nil until StartWatcher; consumers must drain fast — a slow
+// reader drops flashes by design.
+func (e *Engine) LiveEvents() <-chan vaultindex.WatchEvent {
+	if e.watch == nil {
+		return nil
+	}
+	return e.watch.Activity
+}
+
+// StopWatcher releases the fsnotify handle (process exit does it anyway;
+// this keeps long-lived server mode tidy).
+func (e *Engine) StopWatcher() {
+	if e.watch != nil {
+		e.watch.Stop()
+		e.watch = nil
+	}
+}
 
 // ReconcileAll runs the reconcile sweep over all configured roots,
 // collapsing per-root summaries and writing ONE aggregated coverage record.
