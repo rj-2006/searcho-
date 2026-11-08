@@ -253,12 +253,17 @@ func (ix *Index) Search(terms []string, fuzzy bool, maxDistance int, now time.Ti
 // saturate caps raw tf so very long notes do not dominate ranking.
 func saturate(tf int) float64 { return float64(tf) / (float64(tf) + TFSaturation) }
 
-// idf: log(N / df); terms appearing in every doc contribute 0 (pure filter).
+// idf uses smoothed IDF: ln(1 + (N - df + 0.5) / (df + 0.5)).
+// Unlike the classic log(N/df), it never collapses to 0 — which matters
+// enormously for a personal index where a term matching "every" document
+// is the *common case* (few docs), and 0-scores would erase all ranking
+// (and look broken). Returns a positive value for any matched term.
 func (ix *Index) idf(df int) float64 {
-	if len(ix.docs) == 0 || df == 0 {
+	n := float64(len(ix.docs))
+	if df == 0 || n == 0 {
 		return 0
 	}
-	return math.Log(float64(len(ix.docs)) / float64(df))
+	return math.Log(1 + (n-float64(df)+0.5)/(float64(df)+0.5))
 }
 
 // recencyMultiplier: 1 + W·2^(-ageDays/halfLife) — a note edited today gets

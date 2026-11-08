@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // Config is the on-disk configuration file's shape.
@@ -34,6 +35,25 @@ func Default() *Config {
 	}
 }
 
+// expandTilde turns a leading "~" (unexpanded by the OS inside config
+// files) into the real home directory, so hand-written roots like
+// "~/vault" resolve to an absolute path.
+func expandTilde(p string) string {
+	if p == "~" {
+		home, _ := os.UserHomeDir()
+		return home
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		if strings.HasPrefix(p, "~/") {
+			return filepath.Join(home, p[2:])
+		}
+		if strings.HasPrefix(p, "~\\") {
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
 // Load reads the config file if present, overlaying it onto defaults.
 // A missing file is not an error — personal tool, sane defaults.
 func Load() (*Config, error) {
@@ -51,13 +71,15 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
-	// Basic post-load normalization: absolute paths make reconcile
-	// and future fsnotify watches unambiguous.
+	// Basic post-load normalization: tilde expansion + absolute paths make
+	// reconcile and future fsnotify watches unambiguous.
 	for i, r := range cfg.Roots {
-		if abs, err := filepath.Abs(r); err == nil {
+		cfg.Roots[i] = expandTilde(r)
+		if abs, err := filepath.Abs(cfg.Roots[i]); err == nil {
 			cfg.Roots[i] = abs
 		}
 	}
+	cfg.StoragePath = expandTilde(cfg.StoragePath)
 	if abs, err := filepath.Abs(cfg.StoragePath); err == nil {
 		cfg.StoragePath = abs
 	}
@@ -66,6 +88,7 @@ func Load() (*Config, error) {
 
 // AddRoot appends a root (deduplicated) and saves the config file.
 func (c *Config) AddRoot(root string) error {
+	root = expandTilde(root)
 	root, err := filepath.Abs(root)
 	if err != nil {
 		return err

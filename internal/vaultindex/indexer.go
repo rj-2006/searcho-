@@ -97,13 +97,16 @@ func (vx *Indexer) Reconcile(root string) (ReconcileSummary, error) {
 			return nil
 		}
 		if info.IsDir() {
-			if skipDirs[info.Name()] || (info.Name() != "." && strings.HasPrefix(info.Name(), ".")) {
-				return filepath.SkipDir
+			if path != root {
+				// Prune noise INSIDE the root. The root itself is never
+				// pruned (a dot-directory root like ~/.x-tmp or a hidden
+				// vault folder must still be indexed — caught in real use).
+				if skipDirs[info.Name()] || strings.HasPrefix(info.Name(), ".") {
+					return filepath.SkipDir
+				}
+				return nil // normal dir: descend via Walk
 			}
-			return nil
-		}
-		if skipDirs[filepath.Base(filepath.Dir(path))] {
-			return nil
+			return nil // root dir itself: never a document
 		}
 		if !indexExts[strings.ToLower(filepath.Ext(path))] {
 			return nil

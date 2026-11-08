@@ -14,6 +14,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"searcho/internal/search"
+	"searcho/pkg/config"
 )
 
 // reconcileDoneMsg fires after the startup sweep finishes.
@@ -22,6 +23,7 @@ type reconcileDoneMsg struct{ err error }
 // Model is the bubbletea root model.
 type Model struct {
 	engine        *search.Engine
+	cfg           *config.Config
 	input         textinput.Model
 	results       []search.Result
 	cursor        int
@@ -30,6 +32,7 @@ type Model struct {
 	status        string
 	errMsg        string
 	renderedQuery string // last query we searched for (change detection)
+	rootMode      bool   // true while the input is capturing a root path
 }
 
 // editorClosedMsg is returned after $EDITOR exits.
@@ -78,9 +81,13 @@ var (
 
 // New builds the TUI model; it kicks the startup reconcile sweep in the
 // background so search is usable immediately and coverage arrives shortly.
-func New(engine *search.Engine) Model {
+func New(engine *search.Engine, cfg *config.Config) Model {
 	ti := textinput.New()
-	ti.Placeholder = "search your notes…"
+	if len(cfg.Roots) == 0 {
+		ti.Placeholder = "no roots yet — ctrl+n to add your vault/repo path"
+	} else {
+		ti.Placeholder = "search your notes…"
+	}
 	ti.Prompt = "❯ "
 	ti.CharLimit = 256
 	ti.Width = 60
@@ -88,6 +95,7 @@ func New(engine *search.Engine) Model {
 
 	return Model{
 		engine: engine,
+		cfg:    cfg,
 		input:  ti,
 		status: "reconciling roots…",
 	}
@@ -140,6 +148,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		case tea.KeyEnter:
+			if m.rootMode {
+				return m, m.addRootCmd()
+			}
 			if m.cursor < len(m.results) {
 				path := m.results[m.cursor].Doc.Path
 				editor := os.Getenv("EDITOR")
@@ -159,6 +170,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.fuzzy = !m.fuzzy
 			m.runSearch()
 			return m, nil
+		case tea.KeyCtrlN:
+			m.rootMode = !m.rootMode
+			if m.rootMode {
+				m.input.Placeholder = "path to your vault / repo — enter to add"
+				m.input.SetValue("")
+			} else {
+				m.input.Placeholder = "search your notes…"
+				m.input.SetValue("")
+				m.runSearch()
+			}
+			return m, nil
 		}
 
 		var cmd tea.Cmd
@@ -176,6 +198,28 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 // lastQuery is a tiny helper so Update can detect query changes.
 func (m Model) lastQuery() string { return m.renderedQuery }
+
+// addRootCmd registers the path typed in rootMode as a new root, saves the
+// config, and launches a reconcile sweep for everything. Runs in the tea
+// command goroutine (busy work stays off Update).
+func (m *Model) addRootCmd() tea.Cmd {
+	path := strings.TrimSpace(m.input.Value())
+	if path == "" {
+		m.rootMode = false
+		m.input.Placeholder = "search your notes…"
+		return nil
+	}
+	if err := m.cfg.AddRoot(path); err != nil {
+		m.errMsg = fmt.Sprintf("add root: %v", err)
+		return nil
+	}
+	m.rootMode = false
+	m.input.SetValue("")
+	m.input.Placeholder = "search your notes…"
+	m.status = "root added — reconciling…"
+	m.engine.SetRoots(m.cfg.Roots)
+	return reconcileCmd(m.engine)
+}
 
 func (m *Model) runSearch() {
 	query := m.input.Value()
@@ -205,6 +249,11 @@ func (m Model) View() string {
 	}
 
 	switch {
+	case len(m.results) == 0 && len(m.cfg.Roots) == 0:
+		b.WriteString(styleBar.Render(" welcome to searcho") + "\n")
+		b.WriteString("  no roots configured yet — indexes nothing, searches nothing.\n")
+		b.WriteString("  " + styleTitle.Render("ctrl+n") + " type a vault/repo path and press enter\n")
+		b.WriteString("  or quit and run: " + styleTitle.Render("searcho index ~/your/vault") + "\n")
 	case len(m.results) == 0:
 		b.WriteString("  " + "no matches — try fewer words, or ctrl+f for fuzzy\n")
 	default:
@@ -237,7 +286,7 @@ func (m Model) View() string {
 		m.status, cov.Docs, cov.Files-cov.Failed, cov.Files, cov.Failed,
 		cov.LastReconcile.Format("15:04:05"),
 		boolish(m.fuzzy))
-	help := "↑/↓ select · enter open in $EDITOR · ctrl+f fuzzy · esc quit"
+	help := "↑/↓ select · enter open · ctrl+n add root · ctrl+f fuzzy · esc quit"
 
 	b.WriteString("\n")
 	b.WriteString(styleStatus.Render(status) + "\n")
@@ -289,8 +338,8 @@ func boolish(b bool) string {
 }
 
 // Run starts the TUI in alt-screen mode.
-func Run(engine *search.Engine) error {
-	p := tea.NewProgram(New(engine), tea.WithAltScreen())
+func Run(engine *search.Engine, cfg *config.Config) error {
+	p := tea.NewProgram(New(engine, cfg), tea.WithAltScreen())
 	_, err := p.Run()
 	return err
 }
