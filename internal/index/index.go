@@ -48,6 +48,14 @@ type TitlePosting struct {
 	Freq  int
 }
 
+// PathPosting is the folder-name field: the file's directory path relative
+// to its indexed root, tokenized. You remember notes by *where they live*
+// ("that thing in my interviews folder") — so folder names are searchable.
+type PathPosting struct {
+	DocID string
+	Freq  int
+}
+
 // Hit is a scored result before snippet rendering.
 // Terms are matched terms sorted by IDF (highest first) and Anchors holds
 // candidate body byte-offsets aligned with Terms (-1 = title-only match).
@@ -61,6 +69,7 @@ type Hit struct {
 // Ranking constants (personal-search tuning; single-user corpus).
 const (
 	TitleWeight     = 3.0  // title hit ≈ 3 body hits of same tf
+	PathWeight      = 1.5  // folder-name hit ≈ 1.5 body hits
 	RecencyWeight   = 0.40 // max relative bonus for a just-edited note
 	RecencyHalfLife = 14.0 // days until the recency bonus halves
 	TFSaturation    = 1.5  // tf/(tf+k) saturation term
@@ -73,6 +82,7 @@ type Index struct {
 	docs  map[string]*Doc           // docID → doc
 	body  map[string][]Posting      // term → body postings
 	title map[string][]TitlePosting // term → title postings
+	path  map[string][]PathPosting  // term → folder-name postings
 }
 
 func New() *Index {
@@ -80,13 +90,14 @@ func New() *Index {
 		docs:  make(map[string]*Doc),
 		body:  make(map[string][]Posting),
 		title: make(map[string][]TitlePosting),
+		path:  make(map[string][]PathPosting),
 	}
 }
 
 // Upsert adds or replaces a document. Replacing an existing ID first
 // removes its old postings, so repeated indexing of a changed file stays
 // consistent without ever double-counting.
-func (ix *Index) Upsert(doc *Doc, bodyToks, titleToks []tokenizer.Token) {
+func (ix *Index) Upsert(doc *Doc, bodyToks, titleToks, pathToks []tokenizer.Token) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 
@@ -107,13 +118,21 @@ func (ix *Index) Upsert(doc *Doc, bodyToks, titleToks []tokenizer.Token) {
 		})
 	}
 
-	titleFreq := make(map[string]int)
-	for _, tok := range titleToks {
-		titleFreq[tok.Text]++
+	addFreqField := func(toks []tokenizer.Token, push func(term string, freq int)) {
+		freq := make(map[string]int)
+		for _, tok := range toks {
+			freq[tok.Text]++
+		}
+		for term, f := range freq {
+			push(term, f)
+		}
 	}
-	for term, f := range titleFreq {
+	addFreqField(titleToks, func(term string, f int) {
 		ix.title[term] = append(ix.title[term], TitlePosting{DocID: doc.ID, Freq: f})
-	}
+	})
+	addFreqField(pathToks, func(term string, f int) {
+		ix.path[term] = append(ix.path[term], PathPosting{DocID: doc.ID, Freq: f})
+	})
 }
 
 // Remove drops a document and all of its postings from both fields.
@@ -157,11 +176,27 @@ func (ix *Index) removeLocked(docID string) {
 			ix.title[term] = kept
 		}
 	}
+
+	for term, pps := range ix.path {
+		kept := pps[:0]
+		for _, p := range pps {
+			if p.DocID != docID {
+				kept = append(kept, p)
+			}
+		}
+		if len(kept) == 0 {
+			delete(ix.path, term)
+		} else {
+			ix.path[term] = kept
+		}
+	}
 }
 
 // Search scores documents against the query terms and returns hits sorted
 // by score (ties: most recently modified first). now is passed in so tests
-// can freeze time.
+// can freeze time. A term can match up to three fields (body, title,
+// folder path); document frequency — and therefore IDF — is computed over
+// the UNION of the fields, so one term contributes one coherent weight.
 func (ix *Index) Search(terms []string, fuzzy bool, maxDistance int, now time.Time) []Hit {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
@@ -171,24 +206,38 @@ func (ix *Index) Search(terms []string, fuzzy bool, maxDistance int, now time.Ti
 		effective = ix.fuzzyExpand(terms, maxDistance)
 	}
 
-	// termIDF: effective terms that matched something, with their IDF.
 	termIDF := make(map[string]float64)
-	// firstOffset: term → docID → first body hit offset (absent for
-	// title-only matches).
+	// firstOffset: term → docID → first body hit offset (absent for non-body matches).
 	firstOffset := make(map[string]map[string]int)
-
 	scores := make(map[string]float64)
 
 	for _, term := range effective {
-		posts, ok := ix.body[term]
-		if ok && len(posts) > 0 {
-			idf := ix.idf(len(posts))
-			termIDF[term] = idf
+		bodyPosts := ix.body[term]
+		titlePosts := ix.title[term]
+		pathPosts := ix.path[term]
+		if len(bodyPosts) == 0 && len(titlePosts) == 0 && len(pathPosts) == 0 {
+			continue
+		}
+
+		// Union document frequency across the three fields.
+		dfSet := make(map[string]struct{}, len(bodyPosts)+len(titlePosts)+len(pathPosts))
+		for _, p := range bodyPosts {
+			dfSet[p.DocID] = struct{}{}
+		}
+		for _, p := range titlePosts {
+			dfSet[p.DocID] = struct{}{}
+		}
+		for _, p := range pathPosts {
+			dfSet[p.DocID] = struct{}{}
+		}
+		idf := ix.idf(len(dfSet))
+		termIDF[term] = idf
+
+		if len(bodyPosts) > 0 {
 			if firstOffset[term] == nil {
 				firstOffset[term] = make(map[string]int)
 			}
-
-			for _, p := range posts {
+			for _, p := range bodyPosts {
 				scores[p.DocID] += saturate(p.Freq) * idf
 				if _, seen := firstOffset[term][p.DocID]; !seen {
 					if len(p.Offsets) > 0 {
@@ -198,15 +247,11 @@ func (ix *Index) Search(terms []string, fuzzy bool, maxDistance int, now time.Ti
 			}
 		}
 
-		// Title-field scoring: simple weighted boost, no offsets needed.
-		for _, tp := range ix.title[term] {
-			if _, isDoc := ix.docs[tp.DocID]; !isDoc {
-				continue
-			}
-			if _, alreadyTerm := termIDF[term]; !alreadyTerm {
-				termIDF[term] = ix.idf(len(ix.title[term]))
-			}
-			scores[tp.DocID] += TitleWeight * termIDF[term]
+		for _, tp := range titlePosts {
+			scores[tp.DocID] += TitleWeight * idf
+		}
+		for _, pp := range pathPosts {
+			scores[pp.DocID] += PathWeight * idf
 		}
 	}
 
@@ -301,6 +346,11 @@ func (ix *Index) fuzzyExpand(terms []string, maxDistance int) []string {
 				add(term)
 			}
 		}
+		for term := range ix.path {
+			if levenshtein(q, term) <= maxDistance {
+				add(term)
+			}
+		}
 	}
 	return out
 }
@@ -339,13 +389,14 @@ type checkPoint struct {
 	Docs  map[string]*Doc
 	Body  map[string][]Posting
 	Title map[string][]TitlePosting
+	Path  map[string][]PathPosting
 }
 
 func (ix *Index) Serialize() ([]byte, error) {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
 
-	cp := checkPoint{Docs: ix.docs, Body: ix.body, Title: ix.title}
+	cp := checkPoint{Docs: ix.docs, Body: ix.body, Title: ix.title, Path: ix.path}
 	var buf []byte
 	if err := gob.NewEncoder(&sliceWriter{buf: &buf}).Encode(cp); err != nil {
 		return nil, err
@@ -370,7 +421,10 @@ func (ix *Index) Deserialize(data []byte) error {
 	if cp.Title == nil {
 		cp.Title = make(map[string][]TitlePosting)
 	}
-	ix.docs, ix.body, ix.title = cp.Docs, cp.Body, cp.Title
+	if cp.Path == nil {
+		cp.Path = make(map[string][]PathPosting)
+	}
+	ix.docs, ix.body, ix.title, ix.path = cp.Docs, cp.Body, cp.Title, cp.Path
 	return nil
 }
 

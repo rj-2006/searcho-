@@ -115,7 +115,7 @@ func (vx *Indexer) Reconcile(root string) (ReconcileSummary, error) {
 		sum.Files++
 		seen[path] = true
 
-		action, err := vx.considerFile(path, info)
+		action, err := vx.considerFile(path, info, root)
 		switch action {
 		case actionSkip:
 			sum.Skipped++
@@ -192,7 +192,7 @@ const (
 // considerFile decides what to do with one file and, when needed, does it.
 // Fast path: mtime+size pre-filter; only then hash. A hash equal to the
 // cached one means mtime churn without content change → skip (touch-proof).
-func (vx *Indexer) considerFile(path string, info os.FileInfo) (fileAction, error) {
+func (vx *Indexer) considerFile(path string, info os.FileInfo, root string) (fileAction, error) {
 	mtime := info.ModTime().Unix()
 	size := info.Size()
 
@@ -212,26 +212,27 @@ func (vx *Indexer) considerFile(path string, info os.FileInfo) (fileAction, erro
 
 	if has && cached.Hash == hash {
 		// Content unchanged; refresh the pre-filter record only.
-		vx.setCache(path, storage.FileMeta{Hash: hash, MTime: mtime, Size: size})
+		vx.setCache(path, storage.FileMeta{Hash: hash, MTime: mtime, Size: size, Root: root})
 		return actionSkip, nil
 	}
 
-	if err := vx.indexOne(path, content, info); err != nil {
+	if _, err := vx.indexOne(path, content, info, root); err != nil {
 		return actionAdd, err
 	}
-	vx.setCache(path, storage.FileMeta{Hash: hash, MTime: mtime, Size: size})
+	vx.setCache(path, storage.FileMeta{Hash: hash, MTime: mtime, Size: size, Root: root})
 	if has {
 		return actionIndex, nil
 	}
 	return actionAdd, nil
 }
 
-// indexOne tokenizes title + body and persists doc metadata and content.
-func (vx *Indexer) indexOne(path string, content []byte, info os.FileInfo) error {
+// indexOne tokenizes title, body and the root-relative FOLDER path, and
+// persists doc metadata and content. Returns the doc so single-file updates
+// can reuse it for their atomic save.
+func (vx *Indexer) indexOne(path string, content []byte, info os.FileInfo, root string) (*index.Doc, error) {
 	docID := docID(path)
 	body := vx.tok.Tokenize(string(content))
 	title := vx.tok.Tokenize(filepath.Base(path))
-
 	doc := &index.Doc{
 		ID:      docID,
 		Path:    path,
@@ -239,21 +240,20 @@ func (vx *Indexer) indexOne(path string, content []byte, info os.FileInfo) error
 		ModTime: info.ModTime().Unix(),
 		Size:    info.Size(),
 	}
-	vx.ix.Upsert(doc, body, title)
+	vx.ix.Upsert(doc, body, title, vx.pathTokens(path, root))
 
 	if err := vx.store.PutDoc(doc); err != nil {
-		return fmt.Errorf("persist doc: %w", err)
+		return nil, fmt.Errorf("persist doc: %w", err)
 	}
 	if err := vx.store.PutContent(docID, content); err != nil {
-		return fmt.Errorf("persist content: %w", err)
+		return nil, fmt.Errorf("persist content: %w", err)
 	}
-	return nil
+	return doc, nil
 }
 
 // UpdateFile re-indexes a single file (M2: fsnotify event path). Strict
 // single-transaction discipline: doc, content, cache AND checkpoint are
 // persisted in ONE BoltDB Update, per the storage-layer contract.
-
 func (vx *Indexer) UpdateFile(path string) error {
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -265,25 +265,40 @@ func (vx *Indexer) UpdateFile(path string) error {
 	}
 	hash := fmt.Sprintf("%x", sha256.Sum256(content))
 
-	docID := docID(path)
-	body := vx.tok.Tokenize(string(content))
-	title := vx.tok.Tokenize(filepath.Base(path))
-	doc := &index.Doc{
-		ID:      docID,
-		Path:    path,
-		Title:   index.TitleOf(path),
-		ModTime: info.ModTime().Unix(),
-		Size:    info.Size(),
+	// The root this file belonged to, from the previous sweep.
+	vx.mu.Lock()
+	root := vx.cache[path].Root
+	vx.mu.Unlock()
+	if root == "" {
+		root = filepath.Dir(path)
 	}
-	vx.ix.Upsert(doc, body, title)
 
-	vx.setCache(path, storage.FileMeta{Hash: hash, MTime: info.ModTime().Unix(), Size: info.Size()})
-
-	// One transaction: metadata + content + cache + checkpoint, atomically.
-	if err := vx.store.SaveFileAtomic(vx.ix, doc, content, vx.cacheSnapshot()); err != nil {
+	if doc, err := vx.indexOne(path, content, info, root); err != nil {
 		return err
+	} else {
+		vx.setCache(path, storage.FileMeta{
+			Hash:  hash,
+			MTime: info.ModTime().Unix(),
+			Size:  info.Size(),
+			Root:  root,
+		})
+		// One transaction: metadata + content + cache + checkpoint, atomically.
+		return vx.store.SaveFileAtomic(vx.ix, doc, content, vx.cacheSnapshot())
 	}
-	return nil
+}
+
+// pathTokens tokenizes the file's directory path relative to its root —
+// every folder component becomes searchable terms ("interview-prep/…").
+func (vx *Indexer) pathTokens(path, root string) []tokenizer.Token {
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == "." || rel == path {
+		return nil
+	}
+	dir := filepath.ToSlash(filepath.Dir(rel))
+	if dir == "." || dir == "/" {
+		return nil
+	}
+	return vx.tok.Tokenize(dir)
 }
 
 // RemoveFile handles a file deleted or moved away (M2 watcher path).

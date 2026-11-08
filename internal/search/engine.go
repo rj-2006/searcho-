@@ -5,6 +5,7 @@ package search
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"searcho/internal/index"
@@ -173,9 +174,9 @@ func anchoredSnippet(content string, h index.Hit, tok *tokenizer.Tokenizer) (str
 		// Title-only match: fall back to the document start.
 		runes := []rune(content)
 		if len(runes) > beforeRunes+afterRunes {
-			return string(runes[:beforeRunes+afterRunes]) + "…", nil
+			return strings.Join(strings.Fields(string(runes[:beforeRunes+afterRunes])), " ") + "…", nil
 		}
-		return content, nil
+		return strings.Join(strings.Fields(content), " "), nil
 	}
 
 	// Byte-safe window expansion to whitespace/run boundaries.
@@ -190,7 +191,11 @@ func anchoredSnippet(content string, h index.Hit, tok *tokenizer.Tokenizer) (str
 	for end < len(content) && !isSpaceByte(content[end]) {
 		end++
 	}
-	text := content[start:end]
+	// Flatten whitespace: the window is rendered as ONE line (result cards
+	// are single-row; a trailing newline or an embedded \n would smear the
+	// layout). Token Start/End are computed on this flattened text, so
+	// spans stay correct.
+	text := strings.Join(strings.Fields(content[start:end]), " ")
 
 	// Spans: re-tokenize the snippet (same pipeline as indexing) and mark
 	// every token matching a query term. Handles stemming mismatch safely:

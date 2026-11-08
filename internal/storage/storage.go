@@ -41,6 +41,7 @@ type FileMeta struct {
 	Hash  string // sha256 hex of file content — the source of truth
 	MTime int64  // seconds; cheap pre-filter before hashing
 	Size  int64
+	Root  string // the registered root this file belongs to (for rel-path tokens) — fields added on disk survive gob round-trips on re-save
 }
 
 // FailedFile records a file that could not be indexed, surfacing silent
