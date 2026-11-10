@@ -283,7 +283,12 @@ func anchoredSnippet(content string, h index.Hit, tok *tokenizer.Tokenizer) (str
 		text += "…"
 	}
 	if start > 0 {
-		text = "…" + text
+		const ellipsis = "…"
+		text = ellipsis + text
+		for i := range spans {
+			spans[i][0] += len(ellipsis)
+			spans[i][1] += len(ellipsis)
+		}
 	}
 	return text, spans
 }
