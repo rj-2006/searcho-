@@ -241,20 +241,21 @@ func (vx *Indexer) considerFile(path string, info os.FileInfo, root string) (fil
 	return actionAdd, nil
 }
 
-// indexOne tokenizes title, body and the root-relative FOLDER path, and
-// persists doc metadata and content. Returns the doc so single-file updates
-// can reuse it for their atomic save. Vault frontmatter (when present)
-// overrides the display title and its tags join the title field with the
-// same boost — a note declaring `title:`/`tags:` says more than its name.
-func (vx *Indexer) indexOne(path string, content []byte, info os.FileInfo, root string) (*index.Doc, error) {
+// buildAndUpsert tokenizes title, body, and the root-relative folder path,
+// parses Obsidian frontmatter when present, and updates the in-memory index.
+// Vault frontmatter overrides the display title and its tags join the title
+// field with the same boost — a note declaring `title:`/`tags:` says more
+// than its filename.
+func (vx *Indexer) buildAndUpsert(path string, content []byte, info os.FileInfo, root string) *index.Doc {
 	docID := docID(path)
 	body := vx.tok.Tokenize(string(content))
-	title := vx.tok.Tokenize(filepath.Base(path))
+	displayTitle := index.TitleOf(path)
+	title := vx.tok.Tokenize(displayTitle)
 
 	doc := &index.Doc{
 		ID:      docID,
 		Path:    path,
-		Title:   index.TitleOf(path),
+		Title:   displayTitle,
 		ModTime: info.ModTime().Unix(),
 		Size:    info.Size(),
 	}
@@ -269,11 +270,17 @@ func (vx *Indexer) indexOne(path string, content []byte, info os.FileInfo, root 
 		}
 	}
 	vx.ix.Upsert(doc, body, title, vx.pathTokens(path, root))
+	return doc
+}
 
+// indexOne updates the in-memory index and persists doc metadata + content
+// for bulk reconcile sweeps (which write cache + checkpoint at the end).
+func (vx *Indexer) indexOne(path string, content []byte, info os.FileInfo, root string) (*index.Doc, error) {
+	doc := vx.buildAndUpsert(path, content, info, root)
 	if err := vx.store.PutDoc(doc); err != nil {
 		return nil, fmt.Errorf("persist doc: %w", err)
 	}
-	if err := vx.store.PutContent(docID, content); err != nil {
+	if err := vx.store.PutContent(doc.ID, content); err != nil {
 		return nil, fmt.Errorf("persist content: %w", err)
 	}
 	return doc, nil
@@ -313,18 +320,22 @@ func (vx *Indexer) UpdateFile(path string) error {
 		root = filepath.Dir(path)
 	}
 
-	if doc, err := vx.indexOne(path, content, info, root); err != nil {
-		return err
-	} else {
-		vx.setCache(path, storage.FileMeta{
-			Hash:  hash,
-			MTime: info.ModTime().Unix(),
-			Size:  info.Size(),
-			Root:  root,
-		})
-		// One transaction: metadata + content + cache + checkpoint, atomically.
-		return vx.store.SaveFileAtomic(vx.ix, doc, content, vx.cacheSnapshot())
+	doc := vx.buildAndUpsert(path, content, info, root)
+	meta := storage.FileMeta{
+		Hash:  hash,
+		MTime: info.ModTime().Unix(),
+		Size:  info.Size(),
+		Root:  root,
 	}
+	// Stage the updated cache snapshot without mutating vx.cache until the
+	// atomic BoltDB commit succeeds, so failed writes never drift state.
+	snap := vx.cacheSnapshot()
+	snap[path] = meta
+	if err := vx.store.SaveFileAtomic(vx.ix, doc, content, snap); err != nil {
+		return err
+	}
+	vx.setCache(path, meta)
+	return nil
 }
 
 // pathTokens tokenizes the file's directory path relative to its root —
