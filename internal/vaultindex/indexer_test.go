@@ -108,3 +108,67 @@ func TestVanishedFileIsReconciled(t *testing.T) {
 		t.Errorf("want 1 doc after cleanup, got %d", st.Docs)
 	}
 }
+
+// Regression: UpdateFile must not index file extensions as title terms and
+// must persist doc, content, cache, and checkpoint atomically so a fresh
+// reader sees the updated state immediately.
+func TestUpdateFileAtomicAndNoExtensionInTitle(t *testing.T) {
+	tmp := t.TempDir()
+	root := filepath.Join(tmp, "vault")
+	if err := os.MkdirAll(root, 0755); err != nil {
+		t.Fatal(err)
+	}
+	note := filepath.Join(root, "alpha-note.md")
+	if err := os.WriteFile(note, []byte("initial body"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(tmp, "atomic.db")
+	store, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ix := index.New()
+	vx, err := New(store, ix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vx.Reconcile(root); err != nil {
+		t.Fatal(err)
+	}
+	if hits := ix.Search([]string{"md"}, false, 2, time.Now()); len(hits) != 0 {
+		t.Fatalf("expected extension 'md' not to be indexed in title, got %d hits", len(hits))
+	}
+
+	if err := os.WriteFile(note, []byte("updated atomic payload"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := vx.UpdateFile(note); err != nil {
+		t.Fatalf("UpdateFile: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen read-only and verify content, cache, and checkpoint all agree.
+	ro, err := storage.OpenReadOnly(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	reloaded := index.New()
+	if err := ro.LoadCheckpoint(reloaded); err != nil {
+		t.Fatal(err)
+	}
+	if hits := reloaded.Search([]string{"payload"}, false, 2, time.Now()); len(hits) != 1 {
+		t.Fatalf("expected 1 hit for 'payload' after atomic save, got %d", len(hits))
+	}
+	body, err := ro.GetContent(docID(note))
+	if err != nil || string(body) != "updated atomic payload" {
+		t.Fatalf("GetContent = %q, err=%v", body, err)
+	}
+	cache, err := ro.GetCache()
+	if err != nil || cache[note].Size != int64(len("updated atomic payload")) {
+		t.Fatalf("GetCache = %+v, err=%v", cache, err)
+	}
+}
