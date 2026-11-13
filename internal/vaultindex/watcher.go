@@ -143,10 +143,10 @@ func (wt *Watcher) fire(path string, act watchAction) {
 	}
 	wt.pending[path] = time.AfterFunc(debounceWindow, func() {
 		wt.mu.Lock()
-		defer wt.mu.Unlock()
 		delete(wt.pending, path)
 		a, ok := wt.action[path]
 		delete(wt.action, path)
+		wt.mu.Unlock()
 		if !ok {
 			return
 		}
@@ -255,7 +255,12 @@ func (wt *Watcher) handle(ev fsnotify.Event) {
 	case ev.Op&fsnotify.Remove != 0:
 		if statErr == nil && info.IsDir() {
 			_ = wt.w.Remove(path)
-			// The dir gone → its files are gone: prune subtree.
+			wt.removeSubtree(path)
+			wt.healRoot(path)
+			return
+		}
+		if wt.hasCachedSubtree(path) {
+			_ = wt.w.Remove(path)
 			wt.removeSubtree(path)
 			wt.healRoot(path)
 			return
@@ -266,7 +271,7 @@ func (wt *Watcher) handle(ev fsnotify.Event) {
 		return
 
 	case ev.Op&fsnotify.Rename != 0:
-		if statErr == nil && info.IsDir() {
+		if (statErr == nil && info.IsDir()) || wt.hasCachedSubtree(path) {
 			_ = wt.w.Remove(path)
 			wt.removeSubtree(path)
 		} else {
@@ -296,6 +301,21 @@ func (wt *Watcher) walkIndexSubtree(dir string) {
 	})
 }
 
+// hasCachedSubtree reports whether any cached file lives inside dir. Used
+// on Remove/Rename events where os.Stat(dir) already fails because the
+// directory is gone from disk.
+func (wt *Watcher) hasCachedSubtree(dir string) bool {
+	prefix := dir + string(os.PathSeparator)
+	wt.vx.mu.Lock()
+	defer wt.vx.mu.Unlock()
+	for path := range wt.vx.cache {
+		if strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // removeSubtree prunes everything cached under dir from the index. The
 // walker path handles doc/cache cleanup through RemoveFile only for
 // direct files; the prefix walk below sweeps nested levels too.
@@ -311,8 +331,9 @@ func (wt *Watcher) removeSubtree(dir string) {
 // healRoot re-adds missing watches for the root that owns path. Renames
 // and incoming dirs leave the inotify set stale; a cheap re-walk heals.
 func (wt *Watcher) healRoot(path string) {
+	sep := string(os.PathSeparator)
 	for _, root := range wt.watchedRoots() {
-		if strings.HasPrefix(path, root) {
+		if path == root || strings.HasPrefix(path, root+sep) {
 			_ = wt.WatchRoot(root)
 			return
 		}
