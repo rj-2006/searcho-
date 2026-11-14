@@ -28,7 +28,7 @@ import (
 type reconcileDoneMsg struct{ err error }
 
 // editorClosedMsg is returned after $EDITOR exits.
-type editorClosedMsg struct{}
+type editorClosedMsg struct{ err error }
 
 // animTickMsg drives the cosine-wave shimmer and startup animation.
 type animTickMsg time.Time
@@ -52,8 +52,9 @@ type Model struct {
 	renderedQuery string // last query we searched for (change detection)
 	rootMode      bool   // true while the input is capturing a root path
 	reconciling   bool   // drives the header shimmer animation
-	startedLive   bool   // watcher armed after first reconcile
+	startedLive   bool            // watcher armed after first reconcile
 	liveCh        <-chan vaultindex.WatchEvent
+	coverage      search.Coverage // cached to avoid hitting bbolt on every animation tick
 
 	// Codex CLI animations
 	animTick       int            // incremented on each tick (~60ms)
@@ -105,8 +106,10 @@ func New(engine *search.Engine, cfg *config.Config) Model {
 		engine:         engine,
 		cfg:            cfg,
 		input:          ti,
+		fuzzy:          cfg.Fuzzy,
 		reconciling:    true,
 		status:         "initial sweep",
+		coverage:       engine.Coverage(),
 		animTick:       0,
 		startupVariant: variant,
 		startupFrame:   0,
@@ -157,6 +160,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case reconcileDoneMsg:
 		m.reconciling = false
+		m.coverage = m.engine.Coverage()
 		if msg.err != nil {
 			m.errMsg = fmt.Sprintf("sweep: %v", msg.err)
 		} else {
@@ -176,11 +180,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case editorClosedMsg:
+		if msg.err != nil {
+			m.errMsg = fmt.Sprintf("editor: %v", msg.err)
+		}
+		return m, nil
+
 	case liveMsg:
 		switch msg.Action {
+		case "done":
+			m.liveCh = nil
+			return m, nil
 		case "added", "updated", "removed":
 			m.status = fmt.Sprintf("%s %s", msg.Action, filepath.Base(msg.Path))
 			m.errMsg = ""
+			m.coverage = m.engine.Coverage()
 			if m.input.Value() != "" {
 				m.runSearch()
 			}
@@ -237,10 +251,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				cmd := exec.Command(editor, path)
 				return m, tea.ExecProcess(cmd, func(err error) tea.Msg {
-					if err != nil {
-						m.errMsg = err.Error()
-					}
-					return editorClosedMsg{}
+					return editorClosedMsg{err: err}
 				})
 			}
 			return m, nil
@@ -298,9 +309,10 @@ func (m *Model) addRootCmd() tea.Cmd {
 	m.status = "root added · sweeping"
 	m.engine.SetRoots(m.cfg.Roots)
 	m.reconciling = true
+	resolved := m.cfg.Roots[len(m.cfg.Roots)-1]
 	return tea.Batch(
 		reconcileCmd(m.engine),
-		watchRootCmd(m.engine, path),
+		watchRootCmd(m.engine, resolved),
 	)
 }
 
@@ -312,7 +324,11 @@ func (m *Model) runSearch() {
 		m.errMsg = ""
 	}
 
-	results, err := m.engine.Search(query, m.fuzzy, 2)
+	maxDist := m.cfg.MaxDistance
+	if maxDist <= 0 {
+		maxDist = 2
+	}
+	results, err := m.engine.Search(query, m.fuzzy, maxDist)
 	if err != nil {
 		m.errMsg = err.Error()
 		results = nil
@@ -397,7 +413,7 @@ func (m Model) header() string {
 
 	// Meta info
 	nRoots := len(m.cfg.Roots)
-	cov := m.engine.Coverage()
+	cov := m.coverage
 	var meta []string
 	if nRoots == 0 {
 		meta = append(meta, StyleMuted.Render("0 roots"))
@@ -555,7 +571,7 @@ func (m Model) renderWelcomeDialog(width int) string {
 
 // footer renders the minimal bottom status line.
 func (m Model) footer() string {
-	cov := m.engine.Coverage()
+	cov := m.coverage
 
 	// Coverage indicator: green dot for full, red dot for issues
 	var dot string
@@ -618,15 +634,16 @@ func formatRecency(modUnix int64) (string, lipgloss.Style) {
 	return s, StyleMuted // dimmed for older
 }
 
-// shorten truncates strings from the left.
+// shorten truncates strings from the left on rune boundaries.
 func shorten(p string, max int) string {
 	if max <= 1 {
 		return "…"
 	}
-	if len(p) <= max {
+	runes := []rune(p)
+	if len(runes) <= max {
 		return p
 	}
-	return "…" + p[len(p)-max:]
+	return "…" + string(runes[len(runes)-max:])
 }
 
 func visibleLen(s string) int {
