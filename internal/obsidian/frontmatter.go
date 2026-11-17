@@ -70,7 +70,7 @@ func tagList(val string) []string {
 	if val == "" || val == "[]" || val == "{}" {
 		return nil
 	}
-	val = strings.TrimPrefix(strings.TrimPrefix(val, "["), "]")
+	val = strings.TrimSuffix(strings.TrimPrefix(val, "["), "]")
 	val = strings.TrimSuffix(strings.TrimPrefix(val, "{"), "}")
 	val = strings.ReplaceAll(val, `"`, "")
 	val = strings.ReplaceAll(val, "[", " ")

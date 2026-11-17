@@ -78,6 +78,12 @@ func main() {
 
 		addr := ":8787"
 		for _, arg := range os.Args[2:] {
+			if info, err := os.Stat(arg); err == nil && info.IsDir() {
+				if err := cfg.AddRoot(arg); err != nil {
+					fatal("add root: %v", err)
+				}
+				continue
+			}
 			if strings.HasPrefix(arg, ":") || !strings.Contains(arg, "/") {
 				addr = arg
 				continue
@@ -87,9 +93,13 @@ func main() {
 			}
 		}
 		engine.SetRoots(cfg.Roots)
+		displayURL := "http://localhost" + addr
+		if !strings.HasPrefix(addr, ":") {
+			displayURL = "http://" + addr
+		}
 		fmt.Printf("\n%sStarting server...\n", gutterHead)
-		fmt.Printf("%sDashboard: http://localhost%s\n", gutterCont, addr)
-		fmt.Printf("%sAPI:       http://localhost%s/api\n", gutterCont, addr)
+		fmt.Printf("%sDashboard: %s\n", gutterCont, displayURL)
+		fmt.Printf("%sAPI:       %s/api\n", gutterCont, displayURL)
 		fmt.Printf("%s%sServer running · Press Ctrl+C to stop\n\n", gutterEnd, cliSuccess.Render("✓ "))
 		if err := server.Run(engine, addr); err != nil {
 			fatal("serve: %v", err)
@@ -332,10 +342,14 @@ func coverageDot(cov search.Coverage) (string, lipgloss.Style) {
 }
 
 func shortenPath(p string, max int) string {
-	if len(p) <= max {
+	if max <= 1 {
+		return "…"
+	}
+	runes := []rune(p)
+	if len(runes) <= max {
 		return p
 	}
-	return "…" + p[len(p)-max:]
+	return "…" + string(runes[len(runes)-max:])
 }
 
 func plural(n int) string {

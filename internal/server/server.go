@@ -104,7 +104,7 @@ func searchHandler(engine *search.Engine) http.HandlerFunc {
 			results = results[:50]
 		}
 
-		out := searchResponse{Query: q, Fuzzy: fuzzy, Count: len(results)}
+		out := searchResponse{Query: q, Fuzzy: fuzzy}
 		if len(results) > 0 {
 			if top := results[0].Score; top > 0 {
 				for _, res := range results {
@@ -122,6 +122,7 @@ func searchHandler(engine *search.Engine) http.HandlerFunc {
 				}
 			}
 		}
+		out.Count = len(out.Results)
 		JSON(w, http.StatusOK, out)
 	}
 }
