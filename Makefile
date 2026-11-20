@@ -2,7 +2,7 @@ BINARY_NAME=searcho
 BUILD_DIR=bin
 MAIN_PATH=./cmd/searcho
 
-.PHONY: all build clean test vet fmt install help
+.PHONY: all build clean test vet fmt install demo bench help
 
 all: build
 
@@ -13,7 +13,13 @@ build:
 	@echo "Build complete: $(BUILD_DIR)/$(BINARY_NAME)"
 
 test:
-	@go test ./...
+	@go test -race ./...
+
+bench:
+	@go test -bench=. -benchmem -run='^$$' ./internal/search
+
+demo: build
+	@./demo/run.sh
 
 vet:
 	@go vet ./...
@@ -29,4 +35,4 @@ clean:
 	@go clean
 
 help:
-	@echo "make build | test | vet | fmt | install | clean"
+	@echo "make build | test | bench | demo | vet | fmt | install | clean"
