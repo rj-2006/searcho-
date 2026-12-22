@@ -4,18 +4,7 @@ Personal search engine for your notes and repos — Obsidian vaults, code, plain
 
 Designed with the **Codex CLI TUI Design System** — minimal, monochrome, adaptive, text-forward, with cosine-wave shimmer animations, 10 startup animation variants, and clean line-gutter (`▌`, `│`, `└`) output patterns.
 
-```
-$ searcho index ~/vault ~/projects
-$ searcho
-  ▌  1. quantum basics   now   100%
-  │  …state vector collapse in superposition…
-  │  ~/vault/quantum.md  #physics #notes
-  │
-  ▌  2. shor algorithm    3d    38%
-  │  …period finding on quantum circuits…
-  │  ~/projects/shor/notes.md
-  └ ✓ 2 results found
-```
+![searcho terminal demo](demo/demo.gif)
 
 ## Why it's not just "another grep"
 
@@ -36,7 +25,7 @@ $ searcho
 
 ## Install & use
 
-Requires Go 1.21+.
+Requires Go 1.27+ (see `go.mod`).
 
 ```bash
 git clone <this repo> && cd searcho
@@ -48,6 +37,30 @@ make build
 ./bin/searcho stats                             # coverage and health report
 ./bin/searcho watch                             # daemon-style live fsnotify indexing
 ./bin/searcho serve :8787                       # HTTP/JSON API + live web dashboard
+```
+
+### Try the demo (zero setup, isolated temp config)
+
+```bash
+make demo              # indexes demo/vault and runs sample CLI queries
+./demo/run.sh tui      # launch the interactive TUI against demo/vault
+./demo/run.sh serve    # launch the web dashboard at http://localhost:8787
+```
+
+Sample output from `make demo`:
+
+```text
+▌ Search: "interview fencing"
+│
+│   1. Raft Consensus Notes  now  100%
+│      …peers. In production systems, pairing a replicated log with fencing tokens prevents split-brain writes when a paused leader wakes up after a network partition heals.
+│      …/demo/vault/interview-prep/raft-consensus.md  #systems #distributed #consensus
+│
+│   2. Consistent Hashing  now   72%
+│      --- title: Consistent Hashing tags: [systems, caching] --- # Consistent Hashing Mapping both cache nodes and keys onto a circular hash ring…
+│      …/demo/vault/interview-prep/consistent-hashing.md  #systems #caching
+│
+└ ✓ 2 results found
 ```
 
 **First run in the TUI with no roots configured?** A rounded onboarding dialog appears and
@@ -93,7 +106,32 @@ Searcho's terminal UI follows the OpenAI Codex CLI design language:
 
 ## Architecture
 
-`cmd/searcho` (CLI + Charm TUI) → `internal/search` (Engine facade + live watcher coordination) → `internal/index` (in-memory inverted index: body/title/path posting maps, tf-idf with title boost 3×, path boost 1.5×, recency decay, fuzzy expansion) and `internal/vaultindex` (walk, hash cache, reconciliation, root-relative folder tokenization, live fsnotify watcher) → `internal/storage` (bbolt, record-oriented: `docs` metadata / `content` raw bytes loaded lazily / `meta` hash-cache + coverage / `ckpt` postings checkpoint). Startup is O(metadata), not O(corpus).
+```mermaid
+flowchart LR
+  CLI["CLI / TUI / HTTP"] --> Engine["internal/search (Engine)"]
+  Engine --> Index["internal/index (in-memory inverted index)"]
+  Engine --> Vault["internal/vaultindex (reconcile + fsnotify watcher)"]
+  Vault --> Tok["internal/tokenizer (Unicode + script boundaries)"]
+  Vault --> FM["internal/obsidian (frontmatter title/tags)"]
+  Vault --> Store["internal/storage (bbolt)"]
+  Engine --> Store
+  Store --> DB[("docs | content (lazy) | meta | ckpt")]
+```
+
+- `docs` stores lightweight metadata loaded eagerly; `content` stores raw bytes loaded lazily per hit, so startup is proportional to metadata size rather than corpus size.
+- `meta` holds the SHA-256 change-detection cache and coverage report; `ckpt` holds the gob-encoded postings checkpoint.
+- Single-file watcher updates commit metadata, content, cache, and checkpoint inside one atomic `bbolt` transaction.
+
+## Benchmarks
+
+Run locally with `make bench` (`go test -bench=. -benchmem -run='^$' ./internal/search`). Measured on a synthetic 1,000-note Markdown corpus (`linux/amd64`, Intel Core Ultra 9 275HX):
+
+| Benchmark | Latency | Memory / op | Allocs / op |
+|---|---:|---:|---:|
+| Cold index (1,000 notes) | 396.7 ms | 93.7 MB | 275,998 |
+| Warm no-op reconcile (1,000 notes) | 26.0 ms | 31.5 MB | 11,891 |
+| Exact search (`quantum consensus latency`) | 2.19 ms | 1.08 MB | 3,233 |
+| Fuzzy search (`quantm consnsus`, dist ≤ 2) | 2.20 ms | 0.91 MB | 3,502 |
 
 ## Status / roadmap
 
